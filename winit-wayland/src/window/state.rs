@@ -627,7 +627,7 @@ impl WindowState {
         self.resize_increments
     }
 
-    /// Set maximum inner window size.
+    /// Set minimum inner window size.
     pub fn set_min_surface_size(&mut self, size: Option<LogicalSize<u32>>) {
         let Some(xdg_toplevel) = self.window.xdg_toplevel() else { return };
 
@@ -636,14 +636,16 @@ impl WindowState {
         size.width = size.width.max(MIN_WINDOW_SIZE.width);
         size.height = size.height.max(MIN_WINDOW_SIZE.height);
 
-        // Add the borders.
+        // Configure snapping and hint reloads operate on inner sizes.
+        self.min_surface_size = size;
+
+        // Only the compositor constraint includes client decorations.
         let size = self
             .frame
             .as_ref()
             .map(|frame| frame.add_borders(size.width, size.height).into())
             .unwrap_or(size);
 
-        self.min_surface_size = size;
         xdg_toplevel.set_min_size(size.width as _, size.height as _);
     }
 
@@ -651,6 +653,7 @@ impl WindowState {
     pub fn set_max_surface_size(&mut self, size: Option<LogicalSize<u32>>) {
         let Some(xdg_toplevel) = self.window.xdg_toplevel() else { return };
 
+        self.max_surface_size = size;
         let size = size.map(|size| {
             self.frame
                 .as_ref()
@@ -658,7 +661,6 @@ impl WindowState {
                 .unwrap_or(size)
         });
 
-        self.max_surface_size = size;
         let size = size.unwrap_or_default();
         xdg_toplevel.set_max_size(size.width as _, size.height as _);
     }
