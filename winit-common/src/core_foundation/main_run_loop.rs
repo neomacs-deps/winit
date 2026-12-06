@@ -117,6 +117,12 @@ impl MainRunLoop {
         // thread. We also know that the run loop is the main-thread run loop, so scheduling a
         // non-`Send` block to that is allowed.
         unsafe { self.main_run_loop.perform_block(Some(mode), Some(&block)) }
+        // `CFRunLoopPerformBlock` only enqueues the block and does not wake the run loop; if a
+        // closure is queued while the run loop is about to sleep (for example from a
+        // `BeforeWaiting` observer such as `AboutToWait` -> `Window::set_maximized`), the block
+        // would stall until an unrelated event wakes the run loop unless we explicitly call
+        // `CFRunLoopWakeUp`.
+        self.wake_up();
     }
 
     /// Add an observer to the main run loop.
