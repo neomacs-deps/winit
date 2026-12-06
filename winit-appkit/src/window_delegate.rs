@@ -1719,24 +1719,27 @@ impl WindowDelegate {
     }
 
     pub(crate) fn is_zoomed(&self) -> bool {
-        // because `isZoomed` doesn't work if the window's borderless,
-        // we make it resizable temporarily.
         let curr_mask = self.window().styleMask();
-
-        let required = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
-        let needs_temp_mask = !curr_mask.contains(required);
-        if needs_temp_mask {
-            self.set_style_mask(required);
+        let native_zoom_mask = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
+        if curr_mask.contains(native_zoom_mask) {
+            return self.window().isZoomed();
         }
-
-        let is_zoomed = self.window().isZoomed();
-
-        // Roll back temp styles
-        if needs_temp_mask {
-            self.set_style_mask(curr_mask);
-        }
-
-        is_zoomed
+        // `-[NSWindow isZoomed]` requires both `Titled` and `Resizable` and returns `false`
+        // otherwise. Do not temporarily toggle `styleMask` here: mutating `styleMask` inside a
+        // read-only query synchronously fires `windowDidResize:` and
+        // `viewDidChangeBackingProperties`, which creates a `SurfaceResized` feedback loop if the
+        // caller inspects `is_maximized()` while handling resize events.
+        let mtm = MainThreadMarker::from(self);
+        let Some(screen) = self.window().screen().or_else(|| NSScreen::mainScreen(mtm)) else {
+            return false;
+        };
+        let frame = self.window().frame();
+        let visible = screen.visibleFrame();
+        const EPSILON: f64 = 1.0;
+        (frame.origin.x - visible.origin.x).abs() <= EPSILON
+            && (frame.origin.y - visible.origin.y).abs() <= EPSILON
+            && (frame.size.width - visible.size.width).abs() <= EPSILON
+            && (frame.size.height - visible.size.height).abs() <= EPSILON
     }
 
     fn saved_style(&self) -> NSWindowStyleMask {
@@ -1805,18 +1808,26 @@ impl WindowDelegate {
             return;
         }
 
-        if self.window().styleMask().contains(NSWindowStyleMask::Resizable) {
-            // Just use the native zoom if resizable
+        if self
+            .window()
+            .styleMask()
+            .contains(NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable)
+        {
+            // Just use the native zoom if titled and resizable
             self.window().zoom(None);
         } else {
-            // if it's not resizable, we set the frame directly
+            // Borderless or non-resizable windows cannot use native `-[NSWindow zoom:]`, so
+            // update the frame directly.
             let new_rect = if maximized {
-                let screen = NSScreen::mainScreen(mtm).expect("no screen found");
-                screen.visibleFrame()
+                self.window()
+                    .screen()
+                    .or_else(|| NSScreen::mainScreen(mtm))
+                    .map(|screen| screen.visibleFrame())
+                    .unwrap_or(DEFAULT_STANDARD_FRAME)
             } else {
                 self.ivars().standard_frame.get().unwrap_or(DEFAULT_STANDARD_FRAME)
             };
-            self.window().setFrame_display(new_rect, false);
+            self.window().setFrame_display(new_rect, true);
         }
     }
 
