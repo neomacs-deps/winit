@@ -55,5 +55,13 @@ objc2-foundation = { workspace = true, optional = true, features = [
     "NSOperation",
 ] }
 
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
+objc2-core-foundation = { workspace = true, features = ["CFDate"] }
+
+[[test]]
+name = "main_run_loop_wake"
+harness = false
+required-features = ["core-foundation"]
+
 [package.metadata.docs.rs]
 all-features = true
