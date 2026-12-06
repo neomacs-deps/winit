@@ -124,6 +124,10 @@ winit-common = { workspace = true, features = [
 [dev-dependencies]
 winit.workspace = true
 
+[[test]]
+name = "borderless_is_maximized"
+harness = false
+
 [package.metadata.docs.rs]
 features = ["serde"]
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
