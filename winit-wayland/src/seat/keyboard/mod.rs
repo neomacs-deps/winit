@@ -12,7 +12,7 @@ use sctk::reexports::client::protocol::wl_seat::WlSeat;
 use sctk::reexports::client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use tracing::warn;
 use winit_common::xkb::Context;
-use winit_core::event::{ElementState, WindowEvent};
+use winit_core::event::{ElementState, EventTimestamp, WindowEvent};
 use winit_core::keyboard::ModifiersState;
 
 use crate::WindowId;
@@ -79,7 +79,8 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     keyboard_state.loop_handle.remove(token);
                 }
 
-                *data.window_id.lock().unwrap() = Some(window_id);
+                state.keyboard_focus_order += 1;
+                *data.focus.lock().unwrap() = Some((window_id, state.keyboard_focus_order));
 
                 // The keyboard focus is considered as general focus.
                 if was_unfocused {
@@ -95,6 +96,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 }
             },
             WlKeyboardEvent::Leave { surface, .. } => {
+                *data.focus.lock().unwrap() = None;
                 let window_id = crate::make_wid(&surface);
 
                 // NOTE: we should drop the repeat regardless whether it was for the present
@@ -115,10 +117,6 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     None => return,
                 };
 
-                // We don't need to update it above, because the next `Enter` will overwrite
-                // anyway.
-                *data.window_id.lock().unwrap() = None;
-
                 if !focused {
                     // Notify that no modifiers are being pressed.
                     state.events_sink.push_window_event(
@@ -129,7 +127,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     state.events_sink.push_window_event(WindowEvent::Focused(false), window_id);
                 }
             },
-            WlKeyboardEvent::Key { serial, key, state: WEnum::Value(key_state), .. }
+            WlKeyboardEvent::Key { serial, time, key, state: WEnum::Value(key_state), .. }
                 if matches!(key_state, WlKeyState::Repeated | WlKeyState::Pressed) =>
             {
                 seat_state.latest_input_serial.set(Some(serial));
@@ -141,6 +139,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     key,
                     ElementState::Pressed,
                     key_state == WlKeyState::Repeated,
+                    Some(EventTimestamp::wayland(time)),
                 );
 
                 let delay = match keyboard_state.repeat_info {
@@ -195,6 +194,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                             repeat_keycode,
                             ElementState::Pressed,
                             true,
+                            None,
                         );
 
                         // NOTE: the gap could change dynamically while repeat is going.
@@ -206,7 +206,11 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     .ok();
             },
             WlKeyboardEvent::Key {
-                serial, key, state: WEnum::Value(WlKeyState::Released), ..
+                serial,
+                time,
+                key,
+                state: WEnum::Value(WlKeyState::Released),
+                ..
             } => {
                 seat_state.latest_input_serial.set(Some(serial));
                 let key = key + 8;
@@ -218,6 +222,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     key,
                     ElementState::Released,
                     false,
+                    Some(EventTimestamp::wayland(time)),
                 );
 
                 if keyboard_state.repeat_info != RepeatInfo::Disable
@@ -243,8 +248,8 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 seat_state.modifiers = xkb_state.modifiers().into();
 
                 // HACK: part of the workaround from `WlKeyboardEvent::Enter`.
-                let window_id = match *data.window_id.lock().unwrap() {
-                    Some(window_id) => window_id,
+                let window_id = match data.focus() {
+                    Some((window_id, _)) => window_id,
                     None => {
                         seat_state.modifiers_pending = true;
                         return;
@@ -350,8 +355,8 @@ impl Default for RepeatInfo {
 /// Keyboard user data.
 #[derive(Debug)]
 pub struct KeyboardData {
-    /// The currently focused window surface. Could be `None` on bugged compositors, like mutter.
-    window_id: Mutex<Option<WindowId>>,
+    /// The focused window and the order in which keyboard focus entered it.
+    focus: Mutex<Option<(WindowId, u64)>>,
 
     /// The seat used to create this keyboard.
     seat: WlSeat,
@@ -359,7 +364,11 @@ pub struct KeyboardData {
 
 impl KeyboardData {
     pub fn new(seat: WlSeat) -> Self {
-        Self { window_id: Default::default(), seat }
+        Self { focus: Default::default(), seat }
+    }
+
+    pub(super) fn focus(&self) -> Option<(WindowId, u64)> {
+        *self.focus.lock().unwrap()
     }
 }
 
@@ -370,15 +379,17 @@ fn key_input(
     keycode: u32,
     state: ElementState,
     repeat: bool,
+    timestamp: Option<EventTimestamp>,
 ) {
-    let window_id = match *data.window_id.lock().unwrap() {
-        Some(window_id) => window_id,
+    let window_id = match data.focus() {
+        Some((window_id, _)) => window_id,
         None => return,
     };
 
     if let Some(mut key_context) = keyboard_state.xkb_context.key_context() {
         let event = key_context.process_key_event(keycode, state, repeat);
-        let event = WindowEvent::KeyboardInput { device_id: None, event, is_synthetic: false };
+        let event =
+            WindowEvent::KeyboardInput { device_id: None, event, is_synthetic: false, timestamp };
         event_sink.push_window_event(event, window_id);
     }
 }

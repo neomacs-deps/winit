@@ -869,7 +869,7 @@ impl UnownedWindow {
             // Attempt to make keyboard input repeat detectable
             unsafe {
                 let mut supported_ptr = ffi::False;
-                (xconn.xlib.XkbSetDetectableAutoRepeat)(
+                (xconn.xlib().XkbSetDetectableAutoRepeat)(
                     xconn.display,
                     ffi::True,
                     &mut supported_ptr,

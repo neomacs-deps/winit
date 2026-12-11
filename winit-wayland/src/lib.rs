@@ -27,6 +27,8 @@ use sctk::reexports::client::Proxy;
 use sctk::reexports::client::backend::ObjectId;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::shm::slot::{Buffer, CreateBufferError, SlotPool};
+use wayland_client::Connection;
+use wayland_client::protocol::wl_data_offer::WlDataOffer;
 use wayland_client::protocol::wl_shm::Format;
 use winit_core::data_transfer::DataTransferId;
 use winit_core::event_loop::ActiveEventLoop as CoreActiveEventLoop;
@@ -54,16 +56,36 @@ pub use self::popup::Popup;
 pub use self::window::Window;
 use crate::dialog::Dialog;
 
+/// A clipboard selection offered to Winit's data device on the focused seat.
+#[derive(Debug)]
+pub struct ClipboardOffer {
+    /// Connection carrying the offer.
+    pub connection: Connection,
+    /// The clipboard offer as owned by Winit's data device.
+    pub offer: WlDataOffer,
+    /// MIME types advertised for this offer.
+    pub mime_types: Vec<String>,
+}
+
 /// Additional methods on [`ActiveEventLoop`] that are specific to Wayland.
 pub trait ActiveEventLoopExtWayland {
     /// True if the [`ActiveEventLoop`] uses Wayland.
     fn is_wayland(&self) -> bool;
+
+    /// Snapshot the focused seat's clipboard offer for transfer by the caller.
+    ///
+    /// Dispatching a new selection or losing keyboard focus can invalidate the offer.
+    fn clipboard_offer(&self) -> Option<ClipboardOffer>;
 }
 
 impl ActiveEventLoopExtWayland for dyn CoreActiveEventLoop + '_ {
     #[inline]
     fn is_wayland(&self) -> bool {
         self.cast_ref::<ActiveEventLoop>().is_some()
+    }
+
+    fn clipboard_offer(&self) -> Option<ClipboardOffer> {
+        self.cast_ref::<ActiveEventLoop>()?.clipboard_offer()
     }
 }
 

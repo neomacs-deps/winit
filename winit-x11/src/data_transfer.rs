@@ -16,6 +16,7 @@ use winit_core::event_loop::AsyncRequestSerial;
 use winit_core::window::WindowId;
 use x11_dl::xlib::{XPropertyEvent, XSelectionEvent, XSelectionRequestEvent};
 use x11rb::CURRENT_TIME;
+use x11rb::connection::Connection as _;
 use x11rb::errors::ReplyError;
 use x11rb::protocol::xfixes::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt};
@@ -520,6 +521,7 @@ impl DataTransferState {
                 0,
             ])?
             .ignore_error();
+        self.xconn.xcb_connection().flush()?;
 
         Ok(())
     }
@@ -556,6 +558,7 @@ impl DataTransferState {
                 action as _,
             ])?
             .ignore_error();
+        self.xconn.xcb_connection().flush()?;
 
         Ok(())
     }
@@ -964,17 +967,10 @@ impl DataTransferState {
         // more are on the stack.
         let should_emit_convert_selection = state.pending_fetch_types.is_empty();
 
-        let atom = type_.atom();
-        let selection = self.xconn.atoms()[XdndSelection];
-
-        if should_emit_convert_selection {
-            // TODO: The result is stored into a property with the same name as the selection.
-            // Consider using a different name to avoid conflict.
-            if let Err(e) =
-                self.xconn.convert_selection(state.target_window, selection, atom, selection)
-            {
-                return Err(os_error!(format!("could not convert selection: {e}")).into());
-            }
+        if should_emit_convert_selection
+            && let Err(error) = self.xconn.convert_dnd_selection(state.target_window, type_.atom())
+        {
+            return Err(os_error!(error).into());
         }
 
         let serial = AsyncRequestSerial::get();

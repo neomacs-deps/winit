@@ -1,8 +1,9 @@
-use std::{collections::HashMap, slice};
-
-use super::*;
+use std::collections::HashMap;
+use std::slice;
 
 use winit_core::event::{ElementState, ModifiersState};
+
+use super::*;
 
 // Offsets within XModifierKeymap to each set of keycodes.
 // We are only interested in Shift, Control, Alt, and Logo.
@@ -49,7 +50,12 @@ impl ModifierKeymap {
 
     pub fn reset_from_x_connection(&mut self, xconn: &XConnection) {
         {
-            let keymap = xconn.xcb_connection().get_modifier_mapping().expect("get_modifier_mapping failed").reply().expect("get_modifier_mapping failed");
+            let keymap = xconn
+                .xcb_connection()
+                .get_modifier_mapping()
+                .expect("get_modifier_mapping failed")
+                .reply()
+                .expect("get_modifier_mapping failed");
 
             if keymap.is_null() {
                 panic!("failed to allocate XModifierKeymap");
@@ -57,7 +63,7 @@ impl ModifierKeymap {
 
             self.reset_from_x_keymap(&*keymap);
 
-            (xconn.xlib.XFreeModifiermap)(keymap);
+            (xconn.xlib().XFreeModifiermap)(keymap);
         }
     }
 

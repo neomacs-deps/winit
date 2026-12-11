@@ -14,9 +14,11 @@ use calloop::ping::Ping;
 use dpi::LogicalSize;
 use rustix::event::{PollFd, PollFlags};
 use rustix::pipe::{self, PipeFlags};
+use sctk::data_device_manager::data_device::DataDeviceData;
 use sctk::reexports::calloop_wayland_source::WaylandSource;
 use sctk::reexports::client::{Connection, QueueHandle, globals};
 use tracing::warn;
+use wayland_client::Proxy;
 use winit_core::application::ApplicationHandler;
 use winit_core::cursor::{CustomCursor as CoreCustomCursor, CustomCursorSource};
 use winit_core::data_transfer::{DataTransfer, DataTransferId, DataTransferSend, TransferType};
@@ -46,10 +48,10 @@ use proxy::EventLoopProxy;
 use sink::EventSink;
 pub use winit_core::event_loop::EventLoopProxy as CoreEventLoopProxy;
 
-use super::WindowId;
 use super::output::MonitorHandle;
 use super::state::{WindowCompositorUpdate, WinitState};
 use super::window::state::FrameCallbackState;
+use super::{ClipboardOffer, WindowId};
 
 type WaylandDispatcher = calloop::Dispatcher<'static, WaylandSource<WinitState>, WinitState>;
 
@@ -863,6 +865,30 @@ impl PrimarySelectionExt for ActiveEventLoop {
 }
 
 impl ActiveEventLoop {
+    pub(crate) fn clipboard_offer(&self) -> Option<ClipboardOffer> {
+        let state = self.state.borrow();
+        let windows = state.windows.borrow();
+        let (_, seat) = state
+            .seats
+            .values()
+            .filter_map(|seat| {
+                let (window_id, order) = seat.keyboard_focus()?;
+                // The surface can be torn down before its keyboard Leave arrives.
+                windows.contains_key(&window_id).then_some((order, seat))
+            })
+            .max_by_key(|(order, _)| *order)?;
+        let device = seat.data_device()?;
+        let selection = device.inner().data::<DataDeviceData>()?.selection_offer()?;
+        if !selection.inner().is_alive() {
+            return None;
+        }
+        Some(ClipboardOffer {
+            connection: self.handle.connection.clone(),
+            offer: selection.inner().clone(),
+            mime_types: selection.with_mime_types(|types| types.to_vec()),
+        })
+    }
+
     fn clear_exit(&self) {
         self.exit.set(None)
     }

@@ -15,10 +15,14 @@ use x11rb::protocol::{ErrorKind, randr, render};
 use x11rb::xcb_ffi::XCBConnection;
 use x11rb::{CURRENT_TIME, resource_manager};
 
-use super::atoms::Atoms;
+use super::atoms::{Atoms, XdndSelection};
 use super::ffi;
 use super::monitor::MonitorHandle;
+use crate::connection_loss::{
+    ConnectionLossState, NativeLossPolicy, X11ConnectionLossRegistrationError,
+};
 use crate::event_loop::{CookieResultExt as _, X11Error};
+use crate::guarded_connection::{GuardedXcbConnection, NativeHealth};
 
 /// A connection to an X server.
 pub struct XConnection {
@@ -35,7 +39,9 @@ pub struct XConnection {
     /// The manager for the XCB connection.
     ///
     /// The `Option` ensures that we can drop it before we close the `Display`.
-    xcb: Option<XCBConnection>,
+    xcb: Option<GuardedXcbConnection>,
+
+    connection_loss: Arc<ConnectionLossState>,
 
     /// The atoms used by `winit`.
     ///
@@ -92,6 +98,11 @@ impl XConnection {
         unsafe { (xlib.XInitThreads)() };
         unsafe { (xlib.XSetErrorHandler)(error_handler) };
 
+        // Install the native-only process policy before opening a display.
+        // The per-display userdata binding below is initially unarmed; the
+        // application attaches its owner only after normal GUI readiness.
+        let native_loss_policy = NativeLossPolicy::prepare(&xlib);
+
         // calling XOpenDisplay
         let display = unsafe {
             let display = (xlib.XOpenDisplay)(ptr::null());
@@ -100,6 +111,14 @@ impl XConnection {
             }
             display
         };
+
+        let connection_loss = Arc::new(ConnectionLossState::new(display));
+        if let Err(error) = connection_loss.bind_native(&native_loss_policy) {
+            // No userdata policy was installed when registration refused.
+            // Close this still-unowned display before returning the refusal.
+            unsafe { (xlib.XCloseDisplay)(display) };
+            return Err(XNotSupported::ConnectionLossPolicyUnavailable(error));
+        }
 
         // Register XFixes event converters
         let (mut event_base, mut error_base) = (0, 0);
@@ -116,7 +135,9 @@ impl XConnection {
             let conn =
                 unsafe { XCBConnection::from_raw_xcb_connection(xcb_connection.cast(), false) };
 
-            conn.map_err(|e| XNotSupported::XcbConversionError(Arc::new(WrapConnectError(e))))?
+            let conn =
+                conn.map_err(|e| XNotSupported::XcbConversionError(Arc::new(WrapConnectError(e))))?;
+            GuardedXcbConnection::new(conn, connection_loss.clone())
         };
 
         // Get the default screen.
@@ -175,6 +196,7 @@ impl XConnection {
             _xfixes: xfixes,
             display,
             xcb: Some(xcb),
+            connection_loss,
             atoms: Box::new(atoms),
             default_screen,
             timestamp: AtomicU32::new(0),
@@ -188,7 +210,10 @@ impl XConnection {
         })
     }
 
-    fn new_xsettings_screen(xcb: &XCBConnection, default_screen: usize) -> Option<xproto::Atom> {
+    fn new_xsettings_screen(
+        xcb: &GuardedXcbConnection,
+        default_screen: usize,
+    ) -> Option<xproto::Atom> {
         // Fetch the _XSETTINGS_S[screen number] atom.
         let xsettings_screen = xcb
             .intern_atom(false, format!("_XSETTINGS_S{default_screen}").as_bytes())
@@ -228,8 +253,29 @@ impl XConnection {
 
     /// Get the underlying XCB connection.
     #[inline]
-    pub fn xcb_connection(&self) -> &XCBConnection {
+    pub fn xcb_connection(&self) -> &GuardedXcbConnection {
         self.xcb.as_ref().expect("xcb_connection somehow called after drop?")
+    }
+
+    pub(crate) fn connection_loss_state(&self) -> &Arc<ConnectionLossState> {
+        &self.connection_loss
+    }
+
+    pub(crate) fn connection_loss_is_healthy(&self) -> bool {
+        self.xcb_connection().native_error().is_none()
+    }
+
+    /// All direct Xlib request families reject a previously lost epoch before
+    /// entering the foreign library. The I/O trampoline handles a first loss
+    /// discovered inside the call itself.
+    pub(crate) fn xlib(&self) -> &ffi::Xlib {
+        self.connection_loss.preflight_xlib();
+        &self.xlib
+    }
+
+    pub(crate) fn xinput2(&self) -> &ffi::XInput2 {
+        self.connection_loss.preflight_xlib();
+        &self.xinput2
     }
 
     /// Get the list of atoms.
@@ -328,8 +374,8 @@ impl XConnection {
         Ok(display_handle.into())
     }
 
-    /// Issues a request to convert a selection (e.g. atoms[XdndSelection], atoms[Clipboard]) to a
-    /// particular target type. The result is sent in a [`xproto::SelectionNotifyEvent`].
+    /// Requests conversion of a clipboard selection to a target type. The result is sent in a
+    /// [`xproto::SelectionNotifyEvent`].
     pub fn convert_selection(
         &self,
         xwindow: xproto::Window,
@@ -353,6 +399,21 @@ impl XConnection {
             .convert_selection(xwindow, selection, target, property, CURRENT_TIME)?
             .check()?;
 
+        Ok(())
+    }
+
+    pub fn convert_dnd_selection(
+        &self,
+        window: xproto::Window,
+        target: xproto::Atom,
+    ) -> Result<(), X11Error> {
+        let selection = self.atoms()[XdndSelection];
+        let connection = self.xcb_connection();
+        // Keep the XDND message time and send the conversion before returning to the event loop.
+        connection
+            .convert_selection(window, selection, target, selection, self.timestamp())?
+            .ignore_error();
+        connection.flush()?;
         Ok(())
     }
 
@@ -402,7 +463,9 @@ impl fmt::Debug for XConnection {
 impl Drop for XConnection {
     #[inline]
     fn drop(&mut self) {
+        self.connection_loss.preflight_xlib();
         self.xcb = None;
+        self.connection_loss.retire_native_binding();
         unsafe { (self.xlib.XCloseDisplay)(self.display) };
     }
 }
@@ -440,6 +503,9 @@ pub enum XNotSupported {
     /// We encountered an error while converting the connection to XCB.
     XcbConversionError(Arc<dyn Error + Send + Sync + 'static>),
 
+    /// Native connection-loss registration refused before activation.
+    ConnectionLossPolicyUnavailable(X11ConnectionLossRegistrationError),
+
     /// A required X11 extension is not supported.
     ExtensionNotSupported(&'static str),
 }
@@ -457,6 +523,9 @@ impl XNotSupported {
             XNotSupported::LibraryOpenError(_) => "Failed to load one of xlib's shared libraries",
             XNotSupported::XOpenDisplayFailed => "Failed to open connection to X server",
             XNotSupported::XcbConversionError(_) => "Failed to convert Xlib connection to XCB",
+            XNotSupported::ConnectionLossPolicyUnavailable(_) => {
+                "Failed to register the native X11 connection-loss policy"
+            },
             XNotSupported::ExtensionNotSupported(reason) => reason,
         }
     }
@@ -468,6 +537,7 @@ impl Error for XNotSupported {
         match *self {
             XNotSupported::LibraryOpenError(ref err) => Some(err),
             XNotSupported::XcbConversionError(ref err) => Some(&**err),
+            XNotSupported::ConnectionLossPolicyUnavailable(ref err) => Some(err),
             _ => None,
         }
     }

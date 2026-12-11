@@ -1,15 +1,15 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::mem::MaybeUninit;
-use std::os::raw::{c_char, c_int, c_long, c_ulong};
+use std::os::raw::{c_int, c_long, c_ulong};
 use std::slice;
 use std::sync::{Arc, Mutex};
 
 use dpi::{PhysicalPosition, PhysicalSize};
 use winit_common::xkb::{self, Context, XkbState};
 use winit_core::application::ApplicationHandler;
+use winit_core::data_transfer::DataTransferId;
 use winit_core::event::{
-    ButtonSource, DeviceEvent, DeviceId, ElementState, FingerId, Ime, MouseButton,
+    ButtonSource, DeviceEvent, DeviceId, ElementState, EventTimestamp, FingerId, Ime, MouseButton,
     MouseScrollDelta, PointerKind, PointerSource, RawKeyEvent, ScrollSource, SurfaceSizeWriter,
     TouchPhase, WindowEvent,
 };
@@ -22,10 +22,9 @@ use x11_dl::xinput2::{
     XILeaveEvent, XIModifierState, XIRawEvent,
 };
 use x11_dl::xlib::{
-    self, Display as XDisplay, Window as XWindow, XAnyEvent, XClientMessageEvent, XConfigureEvent,
-    XDestroyWindowEvent, XEvent, XExposeEvent, XKeyEvent, XMapEvent, XPropertyEvent,
-    XReparentEvent, XSelectionEvent, XSelectionRequestEvent, XVisibilityEvent, XkbAnyEvent,
-    XkbStateRec,
+    self, Window as XWindow, XAnyEvent, XClientMessageEvent, XConfigureEvent, XDestroyWindowEvent,
+    XEvent, XExposeEvent, XKeyEvent, XMapEvent, XPropertyEvent, XReparentEvent, XSelectionEvent,
+    XSelectionRequestEvent, XVisibilityEvent, XkbAnyEvent, XkbStateRec,
 };
 use x11rb::CURRENT_TIME;
 use x11rb::protocol::sync::{ConnectionExt, Int64};
@@ -51,6 +50,17 @@ pub const MAX_MOD_REPLAY_LEN: usize = 32;
 
 /// The X11 documentation states: "Keycodes lie in the inclusive range `[8, 255]`".
 const KEYCODE_OFFSET: u8 = 8;
+
+fn continuous_scroll_delta(orientation: ScrollOrientation, delta: f64) -> MouseScrollDelta {
+    match orientation {
+        ScrollOrientation::Horizontal => MouseScrollDelta::ContinuousLineDelta(-delta as f32, 0.0),
+        ScrollOrientation::Vertical => MouseScrollDelta::ContinuousLineDelta(0.0, -delta as f32),
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/continuous_scroll_test.rs"]
+mod continuous_scroll_test;
 
 #[derive(Debug)]
 pub struct EventProcessor {
@@ -140,7 +150,7 @@ impl EventProcessor {
     #[must_use]
     fn filter_event(&mut self, xev: &mut XEvent) -> bool {
         unsafe {
-            (self.target.xconn.xlib.XFilterEvent)(xev, {
+            (self.target.xconn.xlib().XFilterEvent)(xev, {
                 let xev: &XAnyEvent = xev.as_ref();
                 xev.window
             }) == xlib::True
@@ -300,40 +310,6 @@ impl EventProcessor {
                 }
             },
         }
-    }
-
-    pub fn poll(&self) -> bool {
-        unsafe { (self.target.xconn.xlib.XPending)(self.target.xconn.display) != 0 }
-    }
-
-    pub fn poll_one_event<'a>(
-        &mut self,
-        event_ptr: &'a mut MaybeUninit<XEvent>,
-    ) -> Option<&'a mut XEvent> {
-        // This function is used to poll and remove a single event
-        // from the Xlib event queue in a non-blocking, atomic way.
-        // XCheckIfEvent is non-blocking and removes events from queue.
-        // XNextEvent can't be used because it blocks while holding the
-        // global Xlib mutex.
-        // XPeekEvent does not remove events from the queue.
-        unsafe extern "C" fn predicate(
-            _display: *mut XDisplay,
-            _event: *mut XEvent,
-            _filter: *mut c_char,
-        ) -> c_int {
-            1
-        }
-
-        let event_initialized = unsafe {
-            (self.target.xconn.xlib.XCheckIfEvent)(
-                self.target.xconn.display,
-                event_ptr.as_mut_ptr(),
-                Some(predicate),
-                std::ptr::null_mut(),
-            ) != 0
-        };
-
-        event_initialized.then(|| unsafe { event_ptr.assume_init_mut() })
     }
 
     pub fn init_device(&self, device: xinput::DeviceId) {
@@ -548,13 +524,19 @@ impl EventProcessor {
         }
 
         if xev.message_type == atoms[XdndDrop] as c_ulong {
+            let drop_source = xev.data.get_long(0) as xproto::Window;
+            let drop_time = xev.data.get_long(2) as xproto::Timestamp;
             let (source_window, transfer_id) = {
                 let dnd = self.target.data_transfer_state.borrow();
                 let Some(state) = dnd.state() else {
                     warn!("Received `XdndDrop` without `XdndEnter`");
                     return;
                 };
-                let source_window = state.source_window;
+                let source_window =
+                    if drop_source == 0 { state.source_window } else { drop_source };
+                if state.version >= 1 && drop_time != 0 {
+                    self.target.xconn.set_timestamp(drop_time);
+                }
 
                 (source_window, state.transfer_id)
             };
@@ -577,9 +559,11 @@ impl EventProcessor {
 
             let mut dnd = self.target.data_transfer_state.borrow_mut();
 
-            if let Some(state) =
-                dnd.state_mut().filter(|state| !state.pending_fetch_types.is_empty())
-            {
+            let Some(state) = dnd.state_mut().filter(|state| state.transfer_id == transfer_id)
+            else {
+                return;
+            };
+            if !state.pending_fetch_types.is_empty() {
                 state.finished = Some((window, source_window));
             } else {
                 unsafe {
@@ -701,50 +685,58 @@ impl EventProcessor {
             let Some((serial, type_)) = state.pending_fetch_types.pop_front() else {
                 return;
             };
-
-            // Annoyingly, `xproto::Atom` and `x11_dl::Atom` are different on 64-bit
-            // but the same on 32-bit, so just casting to `u32` will cause "casting
-            // to same type" clippy warnings when compiled as 32-bit.
-            #[cfg(target_pointer_width = "32")]
-            let target_type = xev.target;
-            #[cfg(target_pointer_width = "64")]
-            let target_type = xev.target as u32;
-
-            if target_type != type_.atom() {
-                let get_name = |atom| {
-                    self.target
-                        .xconn
-                        .xcb_connection()
-                        .get_atom_name(atom)
-                        .ok()
-                        .and_then(|cookie| cookie.reply().ok())
-                        .and_then(|reply| String::from_utf8(reply.name).ok())
-                };
-
-                let expected_type_name = get_name(type_.atom());
-                let found_type_name = get_name(xev.type_ as _);
-
-                let extra_context = match (expected_type_name, found_type_name) {
-                    (Some(expected), Some(found)) => {
-                        format!(" (expected {expected}, found {found})")
-                    },
-                    (Some(expected), None) => format!(" (expected {expected})"),
-                    (None, Some(found)) => format!(" (found {found})"),
-                    (None, None) => "".to_string(),
-                };
-                warn!(
-                    "Received `SelectionNotify` with unexpected type{extra_context}. Continuing, \
-                     but this may be a bug."
-                );
-            }
-
             (state.transfer_id, serial, type_)
         };
 
-        let value = match self.target.data_transfer_state.borrow().read_data(xwindow, type_) {
+        let selection = self.target.xconn.atoms()[XdndSelection];
+        if xev.property != selection as c_ulong {
+            warn!("XDND selection conversion failed (property={})", xev.property);
+            self.advance_or_finish_dnd_transfer(transfer_id);
+            return;
+        }
+
+        // Annoyingly, `xproto::Atom` and `x11_dl::Atom` are different on 64-bit
+        // but the same on 32-bit, so just casting to `u32` will cause "casting
+        // to same type" clippy warnings when compiled as 32-bit.
+        #[cfg(target_pointer_width = "32")]
+        let target_type = xev.target;
+        #[cfg(target_pointer_width = "64")]
+        let target_type = xev.target as u32;
+
+        if target_type != type_.atom() {
+            let get_name = |atom| {
+                self.target
+                    .xconn
+                    .xcb_connection()
+                    .get_atom_name(atom)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .and_then(|reply| String::from_utf8(reply.name).ok())
+            };
+
+            let expected_type_name = get_name(type_.atom());
+            let found_type_name = get_name(xev.type_ as _);
+
+            let extra_context = match (expected_type_name, found_type_name) {
+                (Some(expected), Some(found)) => {
+                    format!(" (expected {expected}, found {found})")
+                },
+                (Some(expected), None) => format!(" (expected {expected})"),
+                (None, Some(found)) => format!(" (found {found})"),
+                (None, None) => "".to_string(),
+            };
+            warn!(
+                "Received `SelectionNotify` with unexpected type{extra_context}. Continuing, but \
+                 this may be a bug."
+            );
+        }
+
+        let value = self.target.data_transfer_state.borrow().read_data(xwindow, type_);
+        let value = match value {
             Ok(value) => Arc::new(value),
             Err(err) => {
                 warn!("Failed to read selection: {err}");
+                self.advance_or_finish_dnd_transfer(transfer_id);
                 return;
             },
         };
@@ -756,28 +748,27 @@ impl EventProcessor {
             serial,
             value,
         });
+        self.advance_or_finish_dnd_transfer(transfer_id);
+    }
 
+    fn advance_or_finish_dnd_transfer(&self, transfer_id: DataTransferId) {
         let mut data_transfer = self.target.data_transfer_state.borrow_mut();
+        let Some(state) =
+            data_transfer.state_mut().filter(|state| state.transfer_id == transfer_id)
+        else {
+            return;
+        };
 
-        // If we have another fetch pending, request it from the drag source window
-        if let Some((window, type_)) = data_transfer.state().and_then(|state| {
-            state
-                .pending_fetch_types
-                .front()
-                .cloned()
-                .map(|(_, type_)| (state.target_window, type_))
-        }) {
-            let selection = self.target.xconn.atoms()[XdndSelection];
-            // TODO: The result is stored into a property named XdndSelection. Consider using a
-            // different name to avoid conflict.
-            if let Err(err) =
-                self.target.xconn.convert_selection(window, selection, type_.atom(), selection)
-            {
-                error!("Could not convert the dropped selection: {err}");
+        while let Some((_, type_)) = state.pending_fetch_types.front() {
+            match self.target.xconn.convert_dnd_selection(state.target_window, type_.atom()) {
+                Ok(()) => return,
+                Err(err) => {
+                    warn!("Could not convert the dropped selection: {err}");
+                    state.pending_fetch_types.pop_front();
+                },
             }
-        } else if let Some((this_window, target_window)) =
-            data_transfer.state().and_then(|state| state.finished)
-        {
+        }
+        if let Some((this_window, target_window)) = state.finished {
             unsafe {
                 data_transfer
                     .send_finished(this_window, target_window)
@@ -1172,8 +1163,12 @@ impl EventProcessor {
 
             if let Some(mut key_processor) = self.xkb_context.key_context() {
                 let event = key_processor.process_key_event(keycode, state, repeat);
-                let event =
-                    WindowEvent::KeyboardInput { device_id: None, event, is_synthetic: false };
+                let event = WindowEvent::KeyboardInput {
+                    device_id: None,
+                    event,
+                    is_synthetic: false,
+                    timestamp: Some(EventTimestamp::x11(xev.time as u32)),
+                };
                 app.window_event(&self.target, window_id, event);
             }
 
@@ -1208,11 +1203,14 @@ impl EventProcessor {
             None => return,
         };
 
-        let xcb = self.target.xconn.xcb_connection().get_raw_xcb_connection();
-
         // Use synthetic state since we're replaying the modifier. The user modifier state
         // will be restored later.
-        let mut xkb_state = match XkbState::new_x11(xcb, keymap) {
+        let mut xkb_state = match self
+            .target
+            .xconn
+            .xcb_connection()
+            .with_xkb_connection(|xcb| XkbState::new_x11(xcb, keymap))
+        {
             Some(xkb_state) => xkb_state,
             None => return,
         };
@@ -1252,6 +1250,7 @@ impl EventProcessor {
         }
 
         let position = PhysicalPosition::new(event.event_x, event.event_y);
+        let timestamp = Some(EventTimestamp::x11(event.time as u32));
 
         let event = match event.detail as u32 {
             xlib::Button1 => WindowEvent::PointerButton {
@@ -1261,6 +1260,7 @@ impl EventProcessor {
                 position,
                 button: MouseButton::Left.into(),
                 is_macos_activation_click: false,
+                timestamp,
             },
             xlib::Button2 => WindowEvent::PointerButton {
                 device_id,
@@ -1269,6 +1269,7 @@ impl EventProcessor {
                 position,
                 button: MouseButton::Middle.into(),
                 is_macos_activation_click: false,
+                timestamp,
             },
             xlib::Button3 => WindowEvent::PointerButton {
                 device_id,
@@ -1277,6 +1278,7 @@ impl EventProcessor {
                 position,
                 button: MouseButton::Right.into(),
                 is_macos_activation_click: false,
+                timestamp,
             },
 
             // Suppress emulated scroll wheel clicks, since we handle the real motion events for
@@ -1295,6 +1297,7 @@ impl EventProcessor {
                         _ => unreachable!(),
                     },
                     phase: TouchPhase::Moved,
+                    timestamp,
                 },
                 ElementState::Released => return,
             },
@@ -1308,6 +1311,7 @@ impl EventProcessor {
                 // 255 is the largest code yielded on X11 (tested).
                 button: MouseButton::try_from_u8((x - 5) as u8).unwrap().into(),
                 is_macos_activation_click: false,
+                timestamp,
             },
             x @ 37..=0xff => WindowEvent::PointerButton {
                 device_id,
@@ -1317,6 +1321,7 @@ impl EventProcessor {
                 // 255 is the largest code yielded on X11 (tested).
                 button: ButtonSource::Unknown(x as u16),
                 is_macos_activation_click: false,
+                timestamp,
             },
             _ => return,
         };
@@ -1355,6 +1360,7 @@ impl EventProcessor {
                 primary: true,
                 position,
                 source: PointerSource::Mouse,
+                timestamp: Some(EventTimestamp::x11(event.time as u32)),
             };
             app.window_event(&self.target, window_id, event);
         } else if cursor_moved.is_none() {
@@ -1386,18 +1392,16 @@ impl EventProcessor {
                 let delta = (x - info.position) / info.increment;
                 info.position = x;
                 // X11 vertical scroll coordinates are opposite to winit's
-                let delta = match info.orientation {
-                    ScrollOrientation::Horizontal => {
-                        MouseScrollDelta::LineDelta(-delta as f32, 0.0)
-                    },
-                    ScrollOrientation::Vertical => MouseScrollDelta::LineDelta(0.0, -delta as f32),
-                };
+                let delta = continuous_scroll_delta(info.orientation, delta);
 
+                // The master pointer is shared by devices with independent scroll streams.
+                let device_id = Some(mkdid(event.sourceid as xinput::DeviceId));
                 let event = WindowEvent::MouseWheel {
                     device_id,
                     delta,
                     phase: TouchPhase::Moved,
                     source: ScrollSource::Unknown,
+                    timestamp: Some(EventTimestamp::x11(event.time as u32)),
                 };
                 events.push(event);
             }
@@ -1520,6 +1524,7 @@ impl EventProcessor {
             primary: true,
             position,
             source: PointerSource::Mouse,
+            timestamp: Some(EventTimestamp::x11(xev.time as u32)),
         };
         app.window_event(&self.target, window_id, event);
     }
@@ -1591,6 +1596,7 @@ impl EventProcessor {
                     primary: true,
                     position: position.cast(),
                     source: PointerSource::Mouse,
+                    timestamp: Some(EventTimestamp::x11(xev.time as u32)),
                 };
                 app.window_event(&self.target, window_id, event);
             }
@@ -1614,6 +1620,7 @@ impl EventProcessor {
                         position,
                         button: ButtonSource::Touch { finger_id, force: None },
                         is_macos_activation_click: false,
+                        timestamp: Some(EventTimestamp::x11(xev.time as u32)),
                     };
                     app.window_event(&self.target, window_id, event);
                 },
@@ -1623,6 +1630,7 @@ impl EventProcessor {
                         primary: is_first_touch,
                         position,
                         source: PointerSource::Touch { finger_id, force: None },
+                        timestamp: Some(EventTimestamp::x11(xev.time as u32)),
                     };
                     app.window_event(&self.target, window_id, event);
                 },
@@ -1634,6 +1642,7 @@ impl EventProcessor {
                         position,
                         button: ButtonSource::Touch { finger_id, force: None },
                         is_macos_activation_click: false,
+                        timestamp: Some(EventTimestamp::x11(xev.time as u32)),
                     };
                     app.window_event(&self.target, window_id, event);
                     let event = WindowEvent::PointerLeft {
@@ -1765,8 +1774,10 @@ impl EventProcessor {
                 if xev.device == self.xkb_context.core_keyboard_id
                     && (keycodes_changed || geometry_changed)
                 {
-                    let xcb = self.target.xconn.xcb_connection().get_raw_xcb_connection();
-                    self.xkb_context.set_keymap_from_x11(xcb);
+                    self.target
+                        .xconn
+                        .xcb_connection()
+                        .with_xkb_connection(|xcb| self.xkb_context.set_keymap_from_x11(xcb));
                     self.xmodmap.reload_from_x_connection(&self.target.xconn);
 
                     let window_id = match self.active_window.map(mkwid) {
@@ -1781,8 +1792,10 @@ impl EventProcessor {
                 }
             },
             xlib::XkbMapNotify => {
-                let xcb = self.target.xconn.xcb_connection().get_raw_xcb_connection();
-                self.xkb_context.set_keymap_from_x11(xcb);
+                self.target
+                    .xconn
+                    .xcb_connection()
+                    .with_xkb_connection(|xcb| self.xkb_context.set_keymap_from_x11(xcb));
                 self.xmodmap.reload_from_x_connection(&self.target.xconn);
                 let window_id = match self.active_window.map(mkwid) {
                     Some(window_id) => window_id,
@@ -1864,7 +1877,7 @@ impl EventProcessor {
 
         unsafe {
             let mut state: XkbStateRec = std::mem::zeroed();
-            if (self.target.xconn.xlib.XkbGetState)(
+            if (self.target.xconn.xlib().XkbGetState)(
                 self.target.xconn.display,
                 XkbId::USE_CORE_KBD.into(),
                 &mut state,
@@ -1985,15 +1998,17 @@ impl EventProcessor {
         app: &mut dyn ApplicationHandler,
     ) {
         // Update modifiers state and emit key events based on which keys are currently pressed.
-        let xcb = target.xconn.xcb_connection().get_raw_xcb_connection();
-
         let keymap = match xkb_context.keymap_mut() {
             Some(keymap) => keymap,
             None => return,
         };
 
         // Send the keys using the synthetic state to not alter the main state.
-        let mut xkb_state = match XkbState::new_x11(xcb, keymap) {
+        let mut xkb_state = match target
+            .xconn
+            .xcb_connection()
+            .with_xkb_connection(|xcb| XkbState::new_x11(xcb, keymap))
+        {
             Some(xkb_state) => xkb_state,
             None => return,
         };
@@ -2004,7 +2019,12 @@ impl EventProcessor {
 
         for keycode in target.xconn.query_keymap().into_iter().filter(|k| *k >= KEYCODE_OFFSET) {
             let event = key_processor.process_key_event(keycode as u32, state, false);
-            let event = WindowEvent::KeyboardInput { device_id: None, event, is_synthetic: true };
+            let event = WindowEvent::KeyboardInput {
+                device_id: None,
+                event,
+                is_synthetic: true,
+                timestamp: None,
+            };
             app.window_event(target, window_id, event);
         }
     }

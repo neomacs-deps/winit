@@ -1063,7 +1063,11 @@ impl WinitState {
         let seat = window
             .focused_seats()
             // HACK: How do we get the correct seat for pointers here?
-            .find_map(|seat| self.seats.get(seat).filter(|seat| seat.data_device().is_some()))
+            .find_map(|seat| {
+                self.seats
+                    .get(seat)
+                    .filter(|seat| seat.data_device().is_some() && seat.pointer_data().is_some())
+            })
             .ok_or(NotSupportedError::new(NO_POINTER_CAP))?;
         let data_device = seat.data_device().ok_or(NotSupportedError::new(NO_POINTER_CAP))?;
 

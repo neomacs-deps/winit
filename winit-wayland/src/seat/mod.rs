@@ -21,6 +21,7 @@ use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::ZwpTabletSea
 use winit_core::event::WindowEvent;
 use winit_core::keyboard::ModifiersState;
 
+use crate::WindowId;
 use crate::state::WinitState;
 
 mod keyboard;
@@ -67,7 +68,7 @@ pub struct WinitSeatState {
     /// The hold pointer gesture bound on the seat.
     pointer_gesture_hold: Option<ZwpPointerGestureHoldV1>,
 
-    /// The drag-and-drop and clipboard state
+    /// The seat data device for clipboard and drag-and-drop.
     data_device: Option<DataDevice>,
 
     /// The primary selection state
@@ -97,6 +98,10 @@ impl WinitSeatState {
     /// been received yet.
     pub fn latest_serial(&self) -> Option<u32> {
         self.latest_input_serial.get()
+    }
+
+    pub(crate) fn keyboard_focus(&self) -> Option<(WindowId, u64)> {
+        self.keyboard_state.as_ref()?.keyboard.data::<KeyboardData>()?.focus()
     }
 
     pub(crate) fn data_device(&self) -> Option<&DataDevice> {
@@ -161,11 +166,6 @@ impl SeatHandler for WinitState {
                     )
                     .expect("failed to create pointer with present capability.");
 
-                seat_state.data_device = self
-                    .data_device_manager_state
-                    .as_ref()
-                    .map(|device| device.get_data_device(queue_handle, &seat));
-
                 seat_state.primary_selection_device = self
                     .primary_selection_manager_state
                     .as_ref()
@@ -203,6 +203,17 @@ impl SeatHandler for WinitState {
                 seat_state.pointer = Some(themed_pointer);
             },
             _ => (),
+        }
+
+        // A keyboard-only seat still needs a data device for selections.
+        // Keep the device with the seat when pointer capability is removed.
+        if seat_state.data_device.is_none()
+            && matches!(capability, SeatCapability::Keyboard | SeatCapability::Pointer)
+        {
+            seat_state.data_device = self
+                .data_device_manager_state
+                .as_ref()
+                .map(|manager| manager.get_data_device(queue_handle, &seat));
         }
 
         if let Some(text_input_state) =
@@ -263,7 +274,6 @@ impl SeatHandler for WinitState {
                     pointer_gesture_hold.destroy();
                 }
 
-                seat_state.data_device = None;
                 seat_state.primary_selection_device = None;
 
                 if let Some(pointer) = seat_state.pointer.take() {

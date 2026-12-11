@@ -11,9 +11,8 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 use std::{fmt, mem, ptr, slice, str};
 
-use calloop::generic::Generic;
+use calloop::EventLoop as Loop;
 use calloop::ping::Ping;
-use calloop::{EventLoop as Loop, Readiness};
 use libc::{LC_CTYPE, setlocale};
 use tracing::warn;
 use winit_common::xkb::Context;
@@ -50,6 +49,7 @@ use crate::atoms::{
 };
 use crate::data_transfer::{ClipboardSelectionType, DataTransferState};
 use crate::event_processor::{EventProcessor, MAX_MOD_REPLAY_LEN};
+use crate::event_queue::NativeEventQueue;
 use crate::ime::{self, Ime, ImeCreationError, ImeSender};
 use crate::util::{self, CustomCursor};
 use crate::window::{UnownedWindow, Window};
@@ -62,9 +62,7 @@ pub(crate) const ALL_MASTER_DEVICES: u16 = 1;
 pub(crate) const ICONIC_STATE: u32 = 3;
 
 /// The underlying x11rb connection that we are using.
-type X11rbConnection = x11rb::xcb_ffi::XCBConnection;
-
-type X11Source = Generic<BorrowedFd<'static>>;
+type X11rbConnection = crate::guarded_connection::GuardedXcbConnection;
 
 pub(crate) static X11_BACKEND: LazyLock<Mutex<Result<Arc<XConnection>, XNotSupported>>> =
     LazyLock::new(|| Mutex::new(XConnection::new(Some(x_error_callback)).map(Arc::new)));
@@ -88,7 +86,7 @@ unsafe extern "C" fn x_error_callback(
         // which do not require initialization.
         let mut buf: [MaybeUninit<c_char>; 1024] = unsafe { MaybeUninit::uninit().assume_init() };
         unsafe {
-            (xconn.xlib.XGetErrorText)(
+            (xconn.xlib().XGetErrorText)(
                 display,
                 (*event).error_code as c_int,
                 buf.as_mut_ptr() as *mut c_char,
@@ -197,6 +195,8 @@ pub struct ActiveEventLoop {
 
 #[derive(Debug)]
 pub struct EventLoop {
+    // Stop and join the native reader before releasing the loop or processor.
+    event_queue: NativeEventQueue,
     loop_running: bool,
     event_loop: Loop<'static, EventLoopState>,
     event_processor: EventProcessor,
@@ -211,9 +211,6 @@ pub(crate) type ActivationItem = (WindowId, winit_core::event_loop::AsyncRequest
 
 #[derive(Debug)]
 struct EventLoopState {
-    /// The latest readiness state for the x11 file descriptor
-    x11_readiness: Readiness,
-
     /// User requested a wake up.
     proxy_wake_up: bool,
 }
@@ -254,7 +251,7 @@ impl EventLoop {
             // Check if set locale is supported by Xlib.
             // If not, calls to some Xlib functions like `XSetLocaleModifiers`
             // will fail.
-            let locale_supported = (xconn.xlib.XSupportsLocale)() == 1;
+            let locale_supported = (xconn.xlib().XSupportsLocale)() == 1;
             if !locale_supported {
                 let unsupported_locale = setlocale(LC_CTYPE, ptr::null());
                 warn!(
@@ -324,22 +321,6 @@ impl EventLoop {
         // Create an event loop.
         let event_loop =
             Loop::<EventLoopState>::try_new().expect("Failed to initialize the event loop");
-        let handle = event_loop.handle();
-
-        // Create the X11 event dispatcher.
-        let source = X11Source::new(
-            // SAFETY: xcb owns the FD and outlives the source.
-            unsafe { BorrowedFd::borrow_raw(xconn.xcb_connection().as_raw_fd()) },
-            calloop::Interest::READ,
-            calloop::Mode::Level,
-        );
-        handle
-            .insert_source(source, |readiness, _, state| {
-                state.x11_readiness = readiness;
-                Ok(calloop::PostAction::Continue)
-            })
-            .expect("Failed to register the X11 event dispatcher");
-
         let (waker, waker_source) =
             calloop::ping::make_ping().expect("Failed to create event loop waker");
         event_loop
@@ -367,7 +348,9 @@ impl EventLoop {
             .expect("Failed to register the event loop waker source");
         let event_loop_proxy = EventLoopProxy::new(user_waker);
 
-        let xkb_context = Context::from_x11_xkb(xconn.xcb_connection().get_raw_xcb_connection())
+        let xkb_context = xconn
+            .xcb_connection()
+            .with_xkb_connection(Context::from_x11_xkb)
             .map_err(|_| NotSupportedError::new("the X11 backend requires XKB 1.0 or newer"))?;
 
         let mut xmodmap = util::ModifierKeymap::new();
@@ -445,13 +428,15 @@ impl EventLoop {
 
         event_processor.init_device(ALL_DEVICES);
 
+        let event_queue = NativeEventQueue::new(event_processor.target.xconn.clone(), waker)?;
         let event_loop = EventLoop {
+            event_queue,
             loop_running: false,
             event_loop,
             event_processor,
             redraw_receiver: PeekableReceiver::from_recv(redraw_channel),
             activation_receiver: PeekableReceiver::from_recv(activation_token_channel),
-            state: EventLoopState { x11_readiness: Readiness::EMPTY, proxy_wake_up: false },
+            state: EventLoopState { proxy_wake_up: false },
         };
 
         Ok(event_loop)
@@ -462,7 +447,7 @@ impl EventLoop {
     }
 
     fn has_pending(&mut self) -> bool {
-        self.event_processor.poll()
+        self.event_queue.is_ready()
             || self.state.proxy_wake_up
             || self.redraw_receiver.has_incoming()
     }
@@ -491,7 +476,6 @@ impl EventLoop {
             min_timeout(control_flow_timeout, timeout)
         };
 
-        self.state.x11_readiness = Readiness::EMPTY;
         if let Err(error) =
             self.event_loop.dispatch(timeout, &mut self.state).map_err(std::io::Error::from)
         {
@@ -595,9 +579,12 @@ impl EventLoop {
     }
 
     fn drain_events(&mut self, app: &mut dyn ApplicationHandler) {
+        let Some(mut pending) = self.event_queue.try_drain() else {
+            return;
+        };
         let mut xev = MaybeUninit::uninit();
 
-        while let Some(xev) = self.event_processor.poll_one_event(&mut xev) {
+        while let Some(xev) = pending.next(&mut xev) {
             self.event_processor.process_event(xev, app);
         }
     }
@@ -1011,7 +998,7 @@ impl<'a> DeviceInfo<'a> {
     pub(crate) fn get(xconn: &'a XConnection, device: c_int) -> Option<Self> {
         unsafe {
             let mut count = 0;
-            let info = (xconn.xinput2.XIQueryDevice)(xconn.display, device, &mut count);
+            let info = (xconn.xinput2().XIQueryDevice)(xconn.display, device, &mut count);
             xconn.check_errors().ok()?;
 
             if info.is_null() || count == 0 {
@@ -1026,7 +1013,7 @@ impl<'a> DeviceInfo<'a> {
 impl Drop for DeviceInfo<'_> {
     fn drop(&mut self) {
         assert!(!self.info.is_null());
-        unsafe { (self.xconn.xinput2.XIFreeDeviceInfo)(self.info as *mut _) };
+        unsafe { (self.xconn.xinput2().XIFreeDeviceInfo)(self.info as *mut _) };
     }
 }
 

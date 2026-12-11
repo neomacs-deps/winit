@@ -1,54 +1,38 @@
-# Neomacs integration fork
+# Neomacs winit fork
 
-`eval-exec/winit` uses `master` as its maintained Neomacs integration branch.
-Keep upstream history and the required platform fixes together here; Neomacs
-pins an exact commit from this branch. Topic branches are not separate release
-channels. The local `origin` remote is upstream `rust-windowing/winit`; `fork`
-is `eval-exec/winit`.
+This branch, `neomacs-0.31.0-beta.5`, starts at upstream
+[`v0.31.0-beta.5`](https://github.com/rust-windowing/winit/releases/tag/v0.31.0-beta.5).
+Neomacs pins an exact revision. The old beta.3 pin is preserved by
+`neomacs-pin-0.31.0-beta.3`.
 
-## Wayland popup lifetime
+## Upstream replacements
 
-Base: upstream `a98b2b217c901f8776a2bdb4ebc35ea7611998ce`.
+- Wayland popup retirement uses upstream `0d0d0625` and `7f8ca80d` to drop
+  pending compositor updates and suppress events for a retired window. The
+  Neomacs `linux_wayland_native_menu_replacement_stress` row exercises
+  replacement inside resize callbacks.
+- X11 cursor hit testing uses upstream `35666a00`. X11 drag sessions use
+  upstream `abae6d20` for enter/leave/drop state. The fork retains protocol
+  handling for the drop source and timestamp, errors, completion and flushing.
+- Wayland's upstream data-transfer API uses distinct drag and clipboard
+  sessions. The fork retains the focused-seat raw clipboard snapshot and its
+  keyboard-only seat support for the Neomacs clipboard worker.
 
-Window creation can roundtrip Wayland from an application event callback.
-That can enqueue compositor updates for a popup which is removed later in
-the same iteration, after the dispatch batch was drained. The next iteration
-used to unwrap the missing window while processing its scale update.
+## Other retained behavior
 
-Retirement now removes that window's pending compositor, synthetic, and input
-events before delivering `Destroyed`. Dispatch also filters absent windows,
-including late events from handles whose native window was closed by its
-parent. Device events and events for live windows keep their ordering.
-
-CryZe reported the same failure and suggested a dispatch guard during
-[upstream popup review](https://github.com/rust-windowing/winit/pull/4543#issuecomment-4692260604).
-This patch additionally retires pending queues at native destruction.
-No upstream PR is being submitted for this fork.
-
-## Verification
-
-```sh
-cargo nextest run -p winit -p winit-wayland \
-  --features softbuffer/wayland,softbuffer/wayland-dlopen --run-ignored all
-```
-
-The ignored native stress test requires a live Linux Wayland compositor and
-creates temporary windows. It checks repeated resize-callback replacement
-and absence of events after destruction. This simpler softbuffer stress test
-also passes on the unpatched backend; it is supplementary coverage, not the
-exact panic reproducer.
-
-The red-capable GPU reproducer lives in Neomacs:
-
-```sh
-RUST_LOG=warn cargo nextest run -p neomacs-display-runtime \
-  --run-ignored only -E 'test(linux_wayland_native_menu_replacement_stress)'
-```
-
-That test deliberately commits popups inside resize callbacks, independently
-of Neomacs's production post-event scheduling. It panicked in the original
-backend at `event_loop/mod.rs:386:58` and passed with this patch. Both projects
-use `cargo nextest`.
+- Wayland stores minimum and maximum constraints in inner surface coordinates,
+  adding decorations only to the requests sent to the compositor.
+- X11 wakes when concurrent XCB users queue events, preserves XI2 continuous
+  scroll units and physical device identity, and routes loss of an established
+  X11 connection through the owned terminal policy.
+- Windows supports opt-in Direct Manipulation precision touchpad panning with
+  gesture reset tests, and names Ctrl+Alt command chords without changing
+  composed AltGr input.
+- AppKit wakes the main run loop after queueing closures during
+  `BeforeWaiting` and checks borderless or non-resizable maximization without
+  changing the style mask in a query.
+- Android preserves named keys, publishes modifier transitions, and handles
+  IME composition and input context transitions.
 
 ## Android named keys and modifiers
 
