@@ -5,6 +5,14 @@ Neomacs pins an exact commit from it. Keep upstream history and the required
 platform fixes together here. Topic branches are not separate release channels. The Neomacs fork is `eval-exec/winit`; upstream is `rust-windowing/winit`.
 Check remote URLs rather than assuming a contributor's local remote names.
 
+## Wayland clipboard receive
+
+`ClipboardOffer` keeps the `wl_data_offer` private. Callers read `mime_types`,
+the seat id, and `receive(mime, bound)`. The receive is marshaled with
+`send_request` under the proxy lock, so a retired offer is
+`ClipboardReceiveError::Retired` and not an empty buffer. The bytes are the
+wire bytes. The bound is a max size plus idle and total deadlines.
+
 ## Native input timestamps
 
 The device input events (`KeyboardInput`, `PointerMoved`, `PointerButton`,
