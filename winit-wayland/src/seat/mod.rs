@@ -90,6 +90,14 @@ pub struct WinitSeatState {
     /// Written by both keyboard and pointer handlers through a shared reference,
     /// so interior mutability is required.
     pub(crate) latest_input_serial: Cell<Option<u32>>,
+
+    /// Number of `wl_keyboard` focus transitions on this seat.
+    ///
+    /// A selection store records this value. If it is unchanged when the
+    /// store's `wl_display.sync` completes, the seat stayed focused across the
+    /// store, so a compositor that accepted it must have echoed its marker
+    /// before the sync; silence therefore means the store was rejected.
+    pub(crate) focus_epoch: Cell<u64>,
 }
 
 impl WinitSeatState {
@@ -105,6 +113,16 @@ impl WinitSeatState {
     /// been received yet.
     pub fn latest_serial(&self) -> Option<u32> {
         self.latest_input_serial.get()
+    }
+
+    /// The seat's current keyboard-focus epoch.
+    pub(crate) fn focus_epoch(&self) -> u64 {
+        self.focus_epoch.get()
+    }
+
+    /// Record a keyboard focus transition on this seat.
+    pub(crate) fn bump_focus_epoch(&self) {
+        self.focus_epoch.set(self.focus_epoch.get().wrapping_add(1));
     }
 
     pub(crate) fn keyboard_focus(&self) -> Option<(WindowId, u64)> {

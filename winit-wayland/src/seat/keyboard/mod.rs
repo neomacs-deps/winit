@@ -35,6 +35,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 return;
             },
         };
+        let focus_epoch = &seat_state.focus_epoch;
         let keyboard_state = match seat_state.keyboard_state.as_mut() {
             Some(keyboard_state) => keyboard_state,
             None => {
@@ -66,6 +67,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 // not yet received a key or button event cannot own the
                 // clipboard.
                 seat_state.latest_input_serial.set(Some(serial));
+                focus_epoch.set(focus_epoch.get().wrapping_add(1));
                 let window_id = crate::make_wid(&surface);
 
                 // Mark the window as focused.
@@ -107,6 +109,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 // used to claim a selection: the protocol ties
                 // `set_selection` to the focused seat's input.
                 seat_state.latest_input_serial.set(None);
+                focus_epoch.set(focus_epoch.get().wrapping_add(1));
                 let window_id = crate::make_wid(&surface);
 
                 // NOTE: we should drop the repeat regardless whether it was for the present
