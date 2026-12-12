@@ -899,7 +899,7 @@ impl ActiveEventLoop {
                     || !state.window_compositor_updates.is_empty())
         };
         if queued {
-            self.event_loop_awakener.ping();
+            let _ = self.event_loop_awakener.ping();
         }
         let state = self.state.borrow();
         let windows = state.windows.borrow();
