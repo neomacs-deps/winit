@@ -61,12 +61,12 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 },
             },
             WlKeyboardEvent::Enter { serial, surface, .. } => {
-                // `wl_keyboard.enter` carries an input serial, and it is the
-                // serial a freshly focused client must use for
-                // `wl_data_device.set_selection`. Without it a client that has
-                // not yet received a key or button event cannot own the
-                // clipboard.
-                seat_state.latest_input_serial.set(Some(serial));
+                // `wl_keyboard.enter` carries a serial valid for
+                // `wl_data_device.set_selection`, but NOT for `xdg_popup.grab`
+                // (which requires an explicit user-input serial). Keep the two
+                // domains separate so opening a submenu after focus enters the
+                // parent popup does not pass the enter serial to `grab`.
+                seat_state.serials.record_selection(serial);
                 focus_epoch.set(focus_epoch.get().wrapping_add(1));
                 let window_id = crate::make_wid(&surface);
 
@@ -107,8 +107,10 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 *data.focus.lock().unwrap() = None;
                 // A serial from a seat that lost keyboard focus must not be
                 // used to claim a selection: the protocol ties
-                // `set_selection` to the focused seat's input.
-                seat_state.latest_input_serial.set(None);
+                // `set_selection` to the focused seat's input. Do not clear
+                // the input serial, which remains valid for popup grabs while
+                // focus moves between parent and popup surfaces.
+                seat_state.serials.clear_selection();
                 focus_epoch.set(focus_epoch.get().wrapping_add(1));
                 let window_id = crate::make_wid(&surface);
 
@@ -143,7 +145,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
             WlKeyboardEvent::Key { serial, time, key, state: WEnum::Value(key_state), .. }
                 if matches!(key_state, WlKeyState::Repeated | WlKeyState::Pressed) =>
             {
-                seat_state.latest_input_serial.set(Some(serial));
+                seat_state.serials.record_input(serial);
                 let key = key + 8;
                 key_input(
                     keyboard_state,
@@ -225,7 +227,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 state: WEnum::Value(WlKeyState::Released),
                 ..
             } => {
-                seat_state.latest_input_serial.set(Some(serial));
+                seat_state.serials.record_input(serial);
                 let key = key + 8;
 
                 key_input(

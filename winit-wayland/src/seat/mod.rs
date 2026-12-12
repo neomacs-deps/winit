@@ -39,6 +39,48 @@ use touch::TouchPoint;
 
 pub(crate) use crate::seat::text_input::ZwpTextInputV3Ext;
 
+/// Wayland serials tracked per seat in two distinct protocol domains:
+///
+/// - `input`: explicit user-input events (key press/release, pointer button
+///   press), valid for `xdg_popup.grab`. Never overwritten by
+///   `wl_keyboard.enter` or cleared by `wl_keyboard.leave`.
+/// - `selection`: valid for `wl_data_device.set_selection` / primary selection
+///   on the focused seat; updated by both explicit user input and
+///   `wl_keyboard.enter`, and cleared on `wl_keyboard.leave`.
+#[derive(Debug, Default)]
+pub(crate) struct SeatSerials {
+    input: Cell<Option<u32>>,
+    selection: Cell<Option<u32>>,
+}
+
+impl SeatSerials {
+    /// Record an explicit user-input serial (key or pointer button press),
+    /// valid for both `xdg_popup.grab` and selection requests.
+    pub(crate) fn record_input(&self, serial: u32) {
+        self.input.set(Some(serial));
+        self.selection.set(Some(serial));
+    }
+
+    /// Record a `wl_keyboard.enter` serial, valid for selection requests on
+    /// the focused seat without overwriting the implicit-grab serial.
+    pub(crate) fn record_selection(&self, serial: u32) {
+        self.selection.set(Some(serial));
+    }
+
+    /// Clear the selection serial when keyboard focus leaves this seat.
+    pub(crate) fn clear_selection(&self) {
+        self.selection.set(None);
+    }
+
+    pub(crate) fn input(&self) -> Option<u32> {
+        self.input.get()
+    }
+
+    pub(crate) fn selection(&self) -> Option<u32> {
+        self.selection.get()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct WinitSeatState {
     /// Registry global key for this seat, used to match across `wl_seat` proxies.
@@ -86,10 +128,8 @@ pub struct WinitSeatState {
     /// Whether we have pending modifiers.
     modifiers_pending: bool,
 
-    /// Serial of the most recent input event (keyboard or pointer) on this seat.
-    /// Written by both keyboard and pointer handlers through a shared reference,
-    /// so interior mutability is required.
-    pub(crate) latest_input_serial: Cell<Option<u32>>,
+    /// Input and selection serials for this seat.
+    pub(crate) serials: SeatSerials,
 
     /// Number of `wl_keyboard` focus transitions on this seat.
     ///
@@ -109,10 +149,16 @@ impl WinitSeatState {
         self.seat_key
     }
 
-    /// Returns the serial of the most recent input event on this seat, or `None` if none has
-    /// been received yet.
+    /// Returns the serial of the most recent explicit user-input event on this
+    /// seat (valid for `xdg_popup.grab`), or `None` if none has been received yet.
     pub fn latest_serial(&self) -> Option<u32> {
-        self.latest_input_serial.get()
+        self.serials.input()
+    }
+
+    /// Returns the serial valid for `set_selection` / `unset_selection` on this
+    /// seat while focused, or `None` if unfocused or no serial has arrived.
+    pub(crate) fn latest_selection_serial(&self) -> Option<u32> {
+        self.serials.selection()
     }
 
     /// The seat's current keyboard-focus epoch.
@@ -372,5 +418,36 @@ impl WinitState {
                 self.events_sink.push_window_event(WindowEvent::Focused(false), *window_id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod serial_tests {
+    use super::WinitSeatState;
+
+    #[test]
+    fn keyboard_enter_and_leave_do_not_clobber_popup_grab_serial() {
+        let seat = WinitSeatState::new(None);
+        assert_eq!(seat.latest_serial(), None);
+        assert_eq!(seat.latest_selection_serial(), None);
+
+        // Fresh focus enter sets selection serial only; not an implicit grab serial.
+        seat.serials.record_selection(10);
+        assert_eq!(seat.latest_serial(), None);
+        assert_eq!(seat.latest_selection_serial(), Some(10));
+
+        // Pointer button press sets both grab and selection serials.
+        seat.serials.record_input(14);
+        assert_eq!(seat.latest_serial(), Some(14));
+        assert_eq!(seat.latest_selection_serial(), Some(14));
+
+        // Popup focus transfer sends wl_keyboard.leave then wl_keyboard.enter(17):
+        // selection serial updates to 17, but popup grab serial MUST stay 14.
+        seat.serials.clear_selection();
+        assert_eq!(seat.latest_serial(), Some(14));
+        assert_eq!(seat.latest_selection_serial(), None);
+        seat.serials.record_selection(17);
+        assert_eq!(seat.latest_serial(), Some(14));
+        assert_eq!(seat.latest_selection_serial(), Some(17));
     }
 }

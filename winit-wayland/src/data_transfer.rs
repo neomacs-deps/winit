@@ -1263,7 +1263,8 @@ impl WinitState {
         let (seat_id, serial, focus_epoch) = self
             .focused_seat_entry()
             .and_then(|(seat_id, seat)| {
-                seat.latest_serial().map(|serial| (seat_id, serial, seat.focus_epoch()))
+                seat.latest_selection_serial()
+                    .map(|serial| (seat_id, serial, seat.focus_epoch()))
             })
             .ok_or(SelectionError::NoFocus)?;
 
@@ -1373,9 +1374,9 @@ impl WinitState {
         &mut self,
         selection: Selection,
     ) -> Result<SelectionRelease, SelectionError> {
-        let focused = self
-            .focused_seat_entry()
-            .and_then(|(seat_id, seat)| seat.latest_serial().map(|serial| (seat_id, serial)));
+        let focused = self.focused_seat_entry().and_then(|(seat_id, seat)| {
+            seat.latest_selection_serial().map(|serial| (seat_id, serial))
+        });
         let focused_id = self.focused_seat_entry().map(|(seat_id, _)| seat_id);
         // A disown targets one seat: the focused one, or the seat that held
         // the newest source when the disown arrives unfocused. Releasing the
