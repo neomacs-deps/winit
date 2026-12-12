@@ -48,6 +48,8 @@ atom_manager! {
     INCR,
 
     // Assorted ICCCM Atoms
+    _NET_CURRENT_DESKTOP,
+    _NET_WORKAREA,
     _NET_WM_ICON,
     _NET_WM_MOVERESIZE,
     _NET_WM_NAME,
