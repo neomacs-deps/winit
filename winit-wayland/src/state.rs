@@ -12,9 +12,10 @@ use sctk::reexports::calloop::LoopHandle;
 use sctk::reexports::client::backend::ObjectId;
 use sctk::reexports::client::globals::GlobalList;
 use sctk::reexports::client::protocol::wl_output::WlOutput;
+use sctk::reexports::client::protocol::wl_seat::WlSeat;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::reexports::client::{Connection, Proxy, QueueHandle};
-use sctk::registry::{ProvidesRegistryState, RegistryState};
+use sctk::registry::{ProvidesRegistryState, RegistryHandler, RegistryState};
 use sctk::seat::SeatState;
 use sctk::seat::pointer::ThemedPointer;
 use sctk::shell::WaylandSurface;
@@ -27,7 +28,7 @@ use sctk::shm::{Shm, ShmHandler};
 use sctk::subcompositor::SubcompositorState;
 use winit_core::error::OsError;
 
-use crate::WindowId;
+use crate::{SeatKey, WindowId};
 use crate::data_transfer::DataTransferState;
 use crate::event_loop::sink::EventSink;
 use crate::output::MonitorHandle;
@@ -82,6 +83,9 @@ pub struct WinitState {
 
     /// Currently handled seats.
     pub seats: HashMap<ObjectId, WinitSeatState>,
+
+    /// Registry global name for a `wl_seat` currently being bound via `SeatState::new_global`.
+    pub(crate) pending_seat_global: Option<u32>,
 
     /// Order of keyboard focus-enter events observed by this event loop.
     pub keyboard_focus_order: u64,
@@ -177,11 +181,21 @@ impl WinitState {
         let output_state = OutputState::new(globals, queue_handle);
         let monitors = output_state.outputs().map(MonitorHandle::new).collect();
 
+        let seat_globals: Vec<u32> = globals.contents().with_list(|list| {
+            list.iter()
+                .filter(|global| global.interface == WlSeat::interface().name)
+                .map(|global| global.name)
+                .collect()
+        });
         let seat_state = SeatState::new(globals, queue_handle);
 
         let mut seats = HashMap::default();
+        let mut seat_globals = seat_globals.into_iter();
         for seat in seat_state.seats() {
-            seats.insert(seat.id(), WinitSeatState::new());
+            seats.insert(
+                seat.id(),
+                WinitSeatState::new(seat_globals.next().map(SeatKey::from_global_name)),
+            );
         }
 
         let (viewporter_state, fractional_scaling_manager) =
@@ -236,6 +250,7 @@ impl WinitState {
             data_transfer_state: Default::default(),
 
             seats,
+            pending_seat_global: None,
             keyboard_focus_order: 0,
             text_input_state: TextInputState::new(globals, queue_handle).ok(),
 
@@ -622,10 +637,37 @@ impl CompositorHandler for WinitState {
 }
 
 impl ProvidesRegistryState for WinitState {
-    sctk::registry_handlers![OutputState, SeatState];
-
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state
+    }
+
+    fn runtime_add_global(
+        &mut self,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+        name: u32,
+        interface: &str,
+        version: u32,
+    ) {
+        <OutputState as RegistryHandler<Self>>::new_global(
+            self, conn, qh, name, interface, version,
+        );
+        if interface == WlSeat::interface().name {
+            self.pending_seat_global = Some(name);
+        }
+        <SeatState as RegistryHandler<Self>>::new_global(self, conn, qh, name, interface, version);
+        self.pending_seat_global = None;
+    }
+
+    fn runtime_remove_global(
+        &mut self,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+        name: u32,
+        interface: &str,
+    ) {
+        <OutputState as RegistryHandler<Self>>::remove_global(self, conn, qh, name, interface);
+        <SeatState as RegistryHandler<Self>>::remove_global(self, conn, qh, name, interface);
     }
 }
 

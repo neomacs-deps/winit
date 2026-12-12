@@ -17,11 +17,13 @@ Neomacs pins an exact revision. The old beta.3 pin is preserved by
 - Wayland's upstream data-transfer API uses distinct drag and clipboard
   sessions. The fork keeps one data device per seat, including keyboard-only
   seats. `ClipboardOffer` no longer hands out the `wl_data_offer`. Callers
-  read `mime_types`, the seat id, and `receive(mime, bound)`. The receive is
-  marshaled under the proxy lock, so a retired offer is
-  `ClipboardReceiveError::Retired` and not an empty buffer. The bytes are the
-  wire bytes: newlines are not rewritten. The bound is a max size plus idle
-  and total deadlines.
+  read `mime_types`, `seat()` as a `SeatKey` (the `wl_registry` global name,
+  stable across independently bound `wl_seat` proxies), and initiate transfers
+  with non-blocking `start_receive(mime, fd)`. The request is marshaled under
+  the proxy lock and flushed on Winit's connection without blocking on the
+  selection owner, so a retired offer is `ClipboardReceiveError::Retired` and
+  not an empty selection while the caller drives pipe reading in its own poll
+  loop.
 
 ## Other retained behavior
 

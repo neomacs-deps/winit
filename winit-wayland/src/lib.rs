@@ -19,19 +19,14 @@
 #![warn(clippy::exhaustive_enums)]
 
 use std::ffi::c_void;
-use std::fs::File;
 use std::hash::BuildHasher;
-use std::io::{self, Read};
-use std::os::fd::AsFd;
+use std::io;
+use std::os::fd::BorrowedFd;
 use std::ptr::NonNull;
-use std::time::{Duration, Instant};
 
 use dpi::{LogicalSize, PhysicalSize};
-use rustix::event::{PollFd, PollFlags, Timespec};
-use rustix::io::Errno;
-use rustix::pipe::{PipeFlags, pipe_with};
 use sctk::reexports::client::Proxy;
-use sctk::reexports::client::backend::ObjectId;
+use sctk::reexports::client::backend::{ObjectId, WaylandError};
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::shm::slot::{Buffer, CreateBufferError, SlotPool};
 use wayland_client::Connection;
@@ -63,35 +58,39 @@ pub use self::popup::Popup;
 pub use self::window::Window;
 use crate::dialog::Dialog;
 
-/// Limits for one clipboard receive on Winit's data device.
+/// Wayland registry global name identifying a `wl_seat` across proxies.
 ///
-/// The read returns the compositor's bytes unchanged. It does not rewrite
-/// newlines. A receive that would pass `max_bytes` fails instead of truncating.
-#[derive(Debug, Clone, Copy)]
-pub struct ClipboardReceiveBound {
-    /// Maximum number of bytes accepted from the pipe.
-    pub max_bytes: usize,
-    /// Give up when this long passes with no new byte.
-    pub idle: Duration,
-    /// Give up when this long passes from the start of the read.
-    pub total: Duration,
+/// Two `wl_seat` proxies bound for the same global on the same display have
+/// distinct Wayland object ids, so comparing `ObjectId` across queues is
+/// always false. `SeatKey` carries the `wl_registry` global name, which
+/// matches across all bindings of that seat on the same display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SeatKey(u32);
+
+impl SeatKey {
+    /// Construct a seat key from its `wl_registry` global name.
+    #[inline]
+    pub const fn from_global_name(global_name: u32) -> Self {
+        Self(global_name)
+    }
+
+    /// Return the `wl_registry` global name for this seat.
+    #[inline]
+    pub const fn global_name(self) -> u32 {
+        self.0
+    }
 }
 
-/// Failure of [`ClipboardOffer::receive`].
+/// Failure of [`ClipboardOffer::start_receive`].
 ///
 /// [`Retired`](Self::Retired) means the offer died before the request was
-/// marshaled. That is not an empty selection. An empty selection is `Ok` of
-/// an empty buffer after the compositor closes the pipe.
+/// marshaled. That is not an empty selection.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ClipboardReceiveError {
     /// The offer was destroyed before `wl_data_offer.receive` was queued.
     Retired,
-    /// `idle` or `total` elapsed before the pipe closed.
-    TimedOut,
-    /// The transfer produced more than [`ClipboardReceiveBound::max_bytes`].
-    Exceeded,
-    /// The pipe, the flush, or the poll failed.
+    /// Flushing Winit's Wayland connection failed.
     Io(io::Error),
 }
 
@@ -99,8 +98,6 @@ impl std::fmt::Display for ClipboardReceiveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Retired => write!(f, "clipboard offer was retired before receive"),
-            Self::TimedOut => write!(f, "clipboard receive timed out"),
-            Self::Exceeded => write!(f, "clipboard receive exceeded its byte bound"),
             Self::Io(error) => write!(f, "clipboard receive failed: {error}"),
         }
     }
@@ -110,28 +107,29 @@ impl std::error::Error for ClipboardReceiveError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
-            Self::Retired | Self::TimedOut | Self::Exceeded => None,
+            Self::Retired => None,
         }
     }
 }
 
 /// Clipboard selection currently offered to Winit's data device on one seat.
 ///
-/// The `wl_data_offer` stays inside Winit. Callers read it through
-/// [`Self::receive`], which marshals the request under the proxy lock so a
-/// retire cannot look like an empty transfer.
+/// The `wl_data_offer` stays inside Winit. Callers initiate transfers through
+/// [`Self::start_receive`], which marshals `wl_data_offer.receive` under the
+/// proxy lock and flushes Winit's connection without blocking on the selection
+/// owner, so a retired offer cannot look like an empty transfer.
 #[derive(Debug)]
 pub struct ClipboardOffer {
     connection: Connection,
     offer: WlDataOffer,
     mime_types: Vec<String>,
-    seat: ObjectId,
+    seat: SeatKey,
 }
 
 impl ClipboardOffer {
-    /// Seat whose data device owns this offer.
-    pub fn seat(&self) -> &ObjectId {
-        &self.seat
+    /// Registry global key of the seat whose data device owns this offer.
+    pub fn seat(&self) -> SeatKey {
+        self.seat
     }
 
     /// Wayland id of the offer. A later snapshot with a different id replaced it.
@@ -146,9 +144,9 @@ impl ClipboardOffer {
 
     /// Fast path for a proxy Winit has already destroyed.
     ///
-    /// A `true` result can go stale before [`Self::receive`] marshals the
-    /// request. Retirement is [`ClipboardReceiveError::Retired`], not an
-    /// empty buffer.
+    /// A `true` result can go stale before [`Self::start_receive`] marshals
+    /// the request. Retirement is [`ClipboardReceiveError::Retired`], not an
+    /// empty selection.
     pub fn is_alive(&self) -> bool {
         self.offer.is_alive()
     }
@@ -156,84 +154,35 @@ impl ClipboardOffer {
     /// Snapshot an offer the caller already holds.
     ///
     /// [`ActiveEventLoop::clipboard_offer`] is the production constructor.
-    /// Tests use this to retire the same proxy the snapshot stores.
+    /// Tests use this to pass a [`SeatKey`] or retire the same proxy the
+    /// snapshot stores.
     pub fn from_live_offer(
         connection: Connection,
         offer: WlDataOffer,
         mime_types: Vec<String>,
-        seat: ObjectId,
+        seat: SeatKey,
     ) -> Self {
         Self { connection, offer, mime_types, seat }
     }
 
-    /// Receive `mime` from this offer, up to `bound`.
+    /// Queue `wl_data_offer.receive` for `mime` into `fd` and flush Winit's
+    /// Wayland connection without blocking on the selection owner.
     ///
-    /// Safe to call off the event-loop thread. The request is sent on Winit's
-    /// connection and flushed before the read. Bytes are the wire bytes.
-    pub fn receive(
+    /// Safe to call off the event-loop thread. The caller owns the pipe and
+    /// drives reading it (with its own poll loop, size cap, and timeouts).
+    pub fn start_receive(
         &self,
         mime: &str,
-        bound: ClipboardReceiveBound,
-    ) -> Result<Vec<u8>, ClipboardReceiveError> {
-        let (read_fd, write_fd) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)
-            .map_err(|error| ClipboardReceiveError::Io(error.into()))?;
+        fd: BorrowedFd<'_>,
+    ) -> Result<(), ClipboardReceiveError> {
         self.offer
-            .send_request(wl_data_offer::Request::Receive {
-                mime_type: mime.to_owned(),
-                fd: write_fd.as_fd(),
-            })
+            .send_request(wl_data_offer::Request::Receive { mime_type: mime.to_owned(), fd })
             .map_err(|_| ClipboardReceiveError::Retired)?;
-        drop(write_fd);
-        self.connection
-            .flush()
-            .map_err(|error| ClipboardReceiveError::Io(io::Error::other(error.to_string())))?;
-        read_bounded(File::from(read_fd), bound)
-    }
-}
-
-fn read_bounded(
-    mut reader: File,
-    bound: ClipboardReceiveBound,
-) -> Result<Vec<u8>, ClipboardReceiveError> {
-    let started = Instant::now();
-    let mut last_progress = started;
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 8 * 1024];
-    loop {
-        if buf.len() > bound.max_bytes {
-            return Err(ClipboardReceiveError::Exceeded);
-        }
-        let total_left = bound.total.saturating_sub(started.elapsed());
-        let idle_left = bound.idle.saturating_sub(last_progress.elapsed());
-        if total_left.is_zero() || idle_left.is_zero() {
-            return Err(ClipboardReceiveError::TimedOut);
-        }
-        let wait = total_left.min(idle_left);
-        let timeout = Timespec::try_from(wait).unwrap_or(Timespec { tv_sec: 1, tv_nsec: 0 });
-        let mut pollfd = [PollFd::new(&reader, PollFlags::IN)];
-        match rustix::event::poll(&mut pollfd, Some(&timeout)) {
-            Ok(0) => return Err(ClipboardReceiveError::TimedOut),
-            Ok(_) => {},
-            Err(Errno::INTR) => continue,
-            Err(error) => return Err(ClipboardReceiveError::Io(error.into())),
-        }
-        let room = bound.max_bytes.saturating_sub(buf.len());
-        let want = room.min(tmp.len());
-        // `room == 0` still has to observe EOF so an exact-sized transfer can succeed.
-        let read_into = if want == 0 { &mut tmp[..1] } else { &mut tmp[..want] };
-        match reader.read(read_into) {
-            Ok(0) => return Ok(buf),
-            Ok(n) if want == 0 => {
-                let _ = n;
-                return Err(ClipboardReceiveError::Exceeded);
-            },
-            Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
-                last_progress = Instant::now();
-            },
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(error) => return Err(ClipboardReceiveError::Io(error)),
+        match self.connection.flush() {
+            Ok(()) => Ok(()),
+            Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Err(WaylandError::Io(err)) => Err(ClipboardReceiveError::Io(err)),
+            Err(error) => Err(ClipboardReceiveError::Io(io::Error::other(error.to_string()))),
         }
     }
 }
@@ -247,8 +196,8 @@ pub trait ActiveEventLoopExtWayland {
     ///
     /// The offer belongs to Winit's data device for that seat, including a
     /// keyboard-only seat. Dispatching a new selection or losing keyboard
-    /// focus retires it. [`ClipboardOffer::receive`] reports that as
-    /// [`ClipboardReceiveError::Retired`] instead of an empty buffer.
+    /// focus retires it. [`ClipboardOffer::start_receive`] reports that as
+    /// [`ClipboardReceiveError::Retired`] instead of an empty selection.
     ///
     /// A selection the compositor has sent but this queue has not dispatched
     /// yet is not in the snapshot. The next call after dispatch observes it.
@@ -412,8 +361,8 @@ fn image_to_buffer(
 #[cfg(test)]
 mod clipboard_receive_tests {
     use std::fs::File;
-    use std::io::Write;
-    use std::time::Duration;
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::AsFd;
 
     use rustix::pipe::{PipeFlags, pipe_with};
     use wayland_client::protocol::wl_data_offer::WlDataOffer;
@@ -421,7 +370,7 @@ mod clipboard_receive_tests {
     use wayland_client::protocol::wl_seat::WlSeat;
     use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 
-    use super::{ClipboardOffer, ClipboardReceiveBound, ClipboardReceiveError, read_bounded};
+    use super::{ClipboardOffer, ClipboardReceiveError, SeatKey};
 
     struct ProxyState;
 
@@ -440,72 +389,100 @@ mod clipboard_receive_tests {
     delegate_noop!(ProxyState: ignore WlDataOffer);
     delegate_noop!(ProxyState: ignore WlSeat);
 
-    fn bound(max_bytes: usize, idle_ms: u64, total_ms: u64) -> ClipboardReceiveBound {
-        ClipboardReceiveBound {
-            max_bytes,
-            idle: Duration::from_millis(idle_ms),
-            total: Duration::from_millis(total_ms),
-        }
-    }
-
     #[test]
-    fn exact_transfer_returns_wire_bytes() {
-        let (read_fd, write_fd) =
-            pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).expect("pipe");
-        let mut writer = File::from(write_fd);
-        writer.write_all(b"a\r\nb").expect("write");
-        drop(writer);
-        let got = read_bounded(File::from(read_fd), bound(64, 200, 500)).expect("read");
-        assert_eq!(got, b"a\r\nb");
-    }
-
-    #[test]
-    fn idle_without_eof_times_out() {
-        let (read_fd, write_fd) =
-            pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).expect("pipe");
-        // Keep the writer alive so the reader never sees EOF.
-        let _writer = File::from(write_fd);
-        let error = read_bounded(File::from(read_fd), bound(64, 30, 200)).expect_err("timeout");
-        assert!(matches!(error, ClipboardReceiveError::TimedOut), "{error}");
-    }
-
-    #[test]
-    fn oversize_transfer_is_not_truncated() {
-        let (read_fd, write_fd) =
-            pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).expect("pipe");
-        let mut writer = File::from(write_fd);
-        writer.write_all(b"01234567").expect("write");
-        drop(writer);
-        let error = read_bounded(File::from(read_fd), bound(4, 200, 500)).expect_err("bound");
-        assert!(matches!(error, ClipboardReceiveError::Exceeded), "{error}");
-    }
-
-    /// An empty selection is `Ok` of an empty buffer after the pipe closes.
-    /// A destroyed offer is [`ClipboardReceiveError::Retired`] and never that
-    /// buffer.
-    #[test]
-    fn retired_offer_is_not_an_empty_selection() {
-        let (read_fd, write_fd) =
-            pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).expect("pipe");
-        drop(File::from(write_fd));
-        let empty = read_bounded(File::from(read_fd), bound(64, 200, 500)).expect("empty");
-        assert_eq!(empty, b"");
-
+    fn start_receive_queues_request_and_flushes_fd_without_blocking() {
         let (client, _server) = std::os::unix::net::UnixStream::pair().expect("socketpair");
         let connection = Connection::from_socket(client).expect("connection");
         let queue = connection.new_event_queue::<ProxyState>();
         let handle = queue.handle();
         let registry = connection.display().get_registry(&handle, ());
-        let seat = registry.bind::<WlSeat, _, _>(1, 1, &handle, ()).id();
         let offer = registry.bind::<WlDataOffer, _, _>(2, 1, &handle, ());
-        let snapshot = ClipboardOffer {
+        let snapshot = ClipboardOffer::from_live_offer(
             connection,
-            offer: offer.clone(),
-            mime_types: vec!["text/plain".to_owned()],
-            seat,
-        };
+            offer,
+            vec!["text/plain;charset=utf-8".to_owned()],
+            SeatKey::from_global_name(1),
+        );
+
+        let (read_fd, write_fd) =
+            pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).expect("pipe");
+        snapshot.start_receive("text/plain;charset=utf-8", write_fd.as_fd()).expect("queued");
+        drop(write_fd);
+
+        // Because the request and fd were flushed into the Unix socket buffer,
+        // the peer still holds a write-end reference and reading returns
+        // WouldBlock rather than EOF.
+        let mut reader = File::from(read_fd);
+        assert_eq!(reader.read(&mut [0]).expect_err("pending peer").kind(), ErrorKind::WouldBlock);
+    }
+
+    /// A destroyed offer reports [`ClipboardReceiveError::Retired`] without
+    /// transferring the pipe write end to the peer socket.
+    #[test]
+    fn retired_offer_is_not_queued() {
+        let (client, _server) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let connection = Connection::from_socket(client).expect("connection");
+        let queue = connection.new_event_queue::<ProxyState>();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let offer = registry.bind::<WlDataOffer, _, _>(2, 1, &handle, ());
+        let snapshot = ClipboardOffer::from_live_offer(
+            connection,
+            offer.clone(),
+            vec!["text/plain".to_owned()],
+            SeatKey::from_global_name(1),
+        );
         offer.destroy();
-        let error = snapshot.receive("text/plain", bound(64, 200, 500)).expect_err("retired");
+
+        let (read_fd, write_fd) =
+            pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).expect("pipe");
+        let error = snapshot.start_receive("text/plain", write_fd.as_fd()).expect_err("retired");
         assert!(matches!(error, ClipboardReceiveError::Retired), "{error}");
+        drop(write_fd);
+
+        // Nothing was transferred, so dropping the local writer reaches EOF immediately.
+        let mut reader = File::from(read_fd);
+        assert_eq!(reader.read(&mut [0]).expect("eof"), 0);
+    }
+
+    #[test]
+    fn closed_connection_reports_io_error_not_retired() {
+        let (client, server) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let connection = Connection::from_socket(client).expect("connection");
+        let queue = connection.new_event_queue::<ProxyState>();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let offer = registry.bind::<WlDataOffer, _, _>(2, 1, &handle, ());
+        let snapshot = ClipboardOffer::from_live_offer(
+            connection,
+            offer,
+            vec!["text/plain".to_owned()],
+            SeatKey::from_global_name(1),
+        );
+        drop(server);
+
+        let (_read_fd, write_fd) =
+            pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).expect("pipe");
+        let error = snapshot.start_receive("text/plain", write_fd.as_fd()).expect_err("io");
+        assert!(matches!(error, ClipboardReceiveError::Io(_)), "{error}");
+    }
+
+    #[test]
+    fn seat_key_matches_registry_global_across_distinct_proxies() {
+        let (client, _server) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let connection = Connection::from_socket(client).expect("connection");
+        let queue = connection.new_event_queue::<ProxyState>();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let seat_a = registry.bind::<WlSeat, _, _>(7, 1, &handle, ());
+        let seat_b = registry.bind::<WlSeat, _, _>(7, 1, &handle, ());
+        assert_ne!(seat_a.id(), seat_b.id());
+
+        let key_a = SeatKey::from_global_name(7);
+        let key_b = SeatKey::from_global_name(7);
+        let key_other = SeatKey::from_global_name(9);
+        assert_eq!(key_a, key_b);
+        assert_eq!(key_a.global_name(), 7);
+        assert_ne!(key_a, key_other);
     }
 }

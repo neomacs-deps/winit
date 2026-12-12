@@ -868,16 +868,16 @@ impl ActiveEventLoop {
     pub(crate) fn clipboard_offer(&self) -> Option<ClipboardOffer> {
         let state = self.state.borrow();
         let windows = state.windows.borrow();
-        let (seat_id, seat) = state
+        let (_, seat) = state
             .seats
-            .iter()
-            .filter_map(|(seat_id, seat)| {
+            .values()
+            .filter_map(|seat| {
                 let (window_id, order) = seat.keyboard_focus()?;
                 // The surface can be torn down before its keyboard Leave arrives.
-                windows.contains_key(&window_id).then_some((order, (seat_id, seat)))
+                windows.contains_key(&window_id).then_some((order, seat))
             })
-            .max_by_key(|(order, _)| *order)
-            .map(|(_, pair)| pair)?;
+            .max_by_key(|(order, _)| *order)?;
+        let seat_key = seat.seat_key()?;
         let device = seat.data_device()?;
         let selection = device.inner().data::<DataDeviceData>()?.selection_offer()?;
         if !selection.inner().is_alive() {
@@ -887,7 +887,7 @@ impl ActiveEventLoop {
             connection: self.handle.connection.clone(),
             offer: selection.inner().clone(),
             mime_types: selection.with_mime_types(|types| types.to_vec()),
-            seat: seat_id.clone(),
+            seat: seat_key,
         })
     }
 

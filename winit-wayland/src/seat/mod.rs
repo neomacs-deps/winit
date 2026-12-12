@@ -21,8 +21,8 @@ use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::ZwpTabletSea
 use winit_core::event::WindowEvent;
 use winit_core::keyboard::ModifiersState;
 
-use crate::WindowId;
 use crate::state::WinitState;
+use crate::{SeatKey, WindowId};
 
 mod keyboard;
 mod pointer;
@@ -41,6 +41,9 @@ pub(crate) use crate::seat::text_input::ZwpTextInputV3Ext;
 
 #[derive(Debug, Default)]
 pub struct WinitSeatState {
+    /// Registry global key for this seat, used to match across `wl_seat` proxies.
+    seat_key: Option<SeatKey>,
+
     /// The pointer bound on the seat.
     pointer: Option<Arc<ThemedPointer<WinitPointerData>>>,
 
@@ -90,8 +93,12 @@ pub struct WinitSeatState {
 }
 
 impl WinitSeatState {
-    pub fn new() -> Self {
-        Default::default()
+    pub fn new(seat_key: Option<SeatKey>) -> Self {
+        Self { seat_key, ..Default::default() }
+    }
+
+    pub(crate) fn seat_key(&self) -> Option<SeatKey> {
+        self.seat_key
     }
 
     /// Returns the serial of the most recent input event on this seat, or `None` if none has
@@ -306,7 +313,8 @@ impl SeatHandler for WinitState {
         _queue_handle: &QueueHandle<Self>,
         seat: WlSeat,
     ) {
-        self.seats.insert(seat.id(), WinitSeatState::new());
+        let seat_key = self.pending_seat_global.take().map(SeatKey::from_global_name);
+        self.seats.insert(seat.id(), WinitSeatState::new(seat_key));
     }
 
     fn remove_seat(
