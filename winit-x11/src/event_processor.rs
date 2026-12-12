@@ -900,7 +900,28 @@ impl EventProcessor {
             drop(shared_state_lock);
 
             if moved {
-                app.window_event(&self.target, window_id, WindowEvent::Moved(outer.into()));
+                let reported_outer = if let Some(parent_xwindow) = window.popup_parent() {
+                    let (parent_x, parent_y) = window.popup_parent_origin_physical(parent_xwindow);
+                    (outer.0 - parent_x, outer.1 - parent_y)
+                } else {
+                    outer
+                };
+                app.window_event(
+                    &self.target,
+                    window_id,
+                    WindowEvent::Moved(reported_outer.into()),
+                );
+                let popup_children: Vec<_> = self
+                    .target
+                    .windows
+                    .borrow()
+                    .values()
+                    .filter_map(|weak| weak.upgrade())
+                    .filter(|child| child.popup_parent() == Some(xwindow))
+                    .collect();
+                for child in popup_children {
+                    child.apply_positioner();
+                }
             }
             outer
         };
@@ -1035,8 +1056,13 @@ impl EventProcessor {
         let window_id = mkwid(window);
 
         // In the event that the window's been destroyed without being dropped first, we
-        // cleanup again here.
-        self.target.windows.borrow_mut().remove(&WindowId::from_raw(window as _));
+        // cleanup again here (including releasing any active popup grab).
+        if let Some(destroyed) =
+            self.target.windows.borrow_mut().remove(&WindowId::from_raw(window as _))
+            && let Some(destroyed) = destroyed.upgrade()
+        {
+            destroyed.release_popup_grab();
+        }
 
         // Since all XIM stuff needs to happen from the same thread, we destroy the input
         // context here instead of when dropping the window.

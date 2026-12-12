@@ -47,8 +47,10 @@ Neomacs pins an exact revision. The old beta.3 pin is preserved by
 - Wayland stores minimum and maximum constraints in inner surface coordinates,
   adding decorations only to the requests sent to the compositor.
 - X11 wakes when concurrent XCB users queue events, preserves XI2 continuous
-  scroll units and physical device identity, and routes loss of an established
-  X11 connection through the owned terminal policy.
+  scroll units and physical device identity, routes loss of an established
+  X11 connection through the owned terminal policy, and supports
+  `WindowType::Popup` as override-redirect windows anchored via
+  `winit_common::positioner::place_window`.
 - Windows supports opt-in Direct Manipulation precision touchpad panning with
   gesture reset tests, and names Ctrl+Alt command chords without changing
   composed AltGr input.

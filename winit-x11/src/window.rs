@@ -5,11 +5,12 @@ use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::os::raw::*;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::{cmp, env};
 
-use dpi::{PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size};
+use dpi::{LogicalSize, PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size};
 use tracing::{debug, info, warn};
+use winit_common::positioner::place_window;
 use winit_core::application::ApplicationHandler;
 use winit_core::cursor::Cursor;
 use winit_core::error::{CreateWindowError, InvalidInput, NotSupportedError, RequestError};
@@ -22,22 +23,24 @@ use winit_core::monitor::{
 use winit_core::window::{
     CursorGrabMode, ImeCapabilities, ImeRequest as CoreImeRequest, ImeRequestError,
     ResizeDirection, Theme, UserAttentionType, Window as CoreWindow, WindowAttributes,
-    WindowButtons, WindowId, WindowLevel,
+    WindowButtons, WindowId, WindowLevel, WindowPositioner,
 };
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::properties::{WmHints, WmSizeHints, WmSizeHintsSpecification};
 use x11rb::protocol::shape::{ConnectionExt as ShapeExt, SK, SO};
 use x11rb::protocol::sync::{ConnectionExt as _, Int64};
+use x11rb::protocol::xinput::ConnectionExt as XInputExt;
 use x11rb::protocol::xproto::{self, ClipOrdering, ConnectionExt as _, Rectangle};
 use x11rb::protocol::{randr, xinput};
 
 use crate::atoms::{
-    _GTK_THEME_VARIANT, _NET_ACTIVE_WINDOW, _NET_WM_ICON, _NET_WM_MOVERESIZE, _NET_WM_NAME,
-    _NET_WM_PID, _NET_WM_PING, _NET_WM_STATE, _NET_WM_STATE_ABOVE, _NET_WM_STATE_BELOW,
-    _NET_WM_STATE_FULLSCREEN, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_MAXIMIZED_HORZ,
-    _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_SYNC_REQUEST, _NET_WM_SYNC_REQUEST_COUNTER,
-    _NET_WM_WINDOW_TYPE, _XEMBED, AtomName, CARD32, UTF8_STRING, WM_CHANGE_STATE,
-    WM_CLIENT_MACHINE, WM_DELETE_WINDOW, WM_PROTOCOLS, WM_STATE, XdndAware,
+    _GTK_THEME_VARIANT, _NET_ACTIVE_WINDOW, _NET_CURRENT_DESKTOP, _NET_WM_ICON, _NET_WM_MOVERESIZE,
+    _NET_WM_NAME, _NET_WM_PID, _NET_WM_PING, _NET_WM_STATE, _NET_WM_STATE_ABOVE,
+    _NET_WM_STATE_BELOW, _NET_WM_STATE_FULLSCREEN, _NET_WM_STATE_HIDDEN,
+    _NET_WM_STATE_MAXIMIZED_HORZ, _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_SYNC_REQUEST,
+    _NET_WM_SYNC_REQUEST_COUNTER, _NET_WM_WINDOW_TYPE, _NET_WORKAREA, _XEMBED, AtomName, CARD32,
+    UTF8_STRING, WM_CHANGE_STATE, WM_CLIENT_MACHINE, WM_DELETE_WINDOW, WM_PROTOCOLS, WM_STATE,
+    XdndAware,
 };
 use crate::data_transfer::ClipboardSelectionType;
 use crate::event_loop::{
@@ -69,12 +72,11 @@ impl Window {
     ) -> Result<Self, CreateWindowError> {
         use winit_core::window::WindowType;
         match attribs.window_type() {
-            WindowType::Window => {
+            WindowType::Window | WindowType::Popup => {
                 let window = Arc::new(UnownedWindow::new(event_loop, attribs)?);
                 event_loop.windows.borrow_mut().insert(window.id(), Arc::downgrade(&window));
                 Ok(Window(window))
             },
-            WindowType::Popup => Err(CreateWindowError::PopupNotSupported),
             WindowType::Dialog => Err(CreateWindowError::DialogNotSupported),
             _ => panic!("Unknown WindowType"),
         }
@@ -83,7 +85,15 @@ impl Window {
 
 impl CoreWindow for Window {
     fn window_type(&self) -> winit_core::window::WindowType {
-        winit_core::window::WindowType::Window
+        self.0.window_type
+    }
+
+    fn positioner(&self) -> WindowPositioner {
+        self.0.positioner()
+    }
+
+    fn set_positioner(&self, positioner: WindowPositioner) {
+        self.0.set_positioner(positioner)
     }
 
     fn id(&self) -> WindowId {
@@ -343,6 +353,10 @@ impl Drop for Window {
         let window = &self.0;
         let xconn = &window.xconn;
 
+        // Release any active popup pointer/keyboard grab before destroying the
+        // window (and re-transfer to a parent popup if nested).
+        window.release_popup_grab();
+
         // Restore the video mode on drop.
         if let Some(Fullscreen::Exclusive(..)) = window.fullscreen() {
             window.set_fullscreen(None);
@@ -352,6 +366,86 @@ impl Drop for Window {
             xconn.xcb_connection().destroy_window(window.id().into_raw() as xproto::Window)
         {
             c.ignore_error();
+        }
+    }
+}
+
+/// RAII owner for an active X11 popup's XI2 pointer grab and core keyboard
+/// grab, guaranteeing ungrab on close, unmap, drop, and unwind.
+#[derive(Debug)]
+struct PopupGrabGuard {
+    xconn: Arc<XConnection>,
+    pointer_grabbed: bool,
+    keyboard_grabbed: bool,
+}
+
+impl PopupGrabGuard {
+    fn acquire(xconn: &Arc<XConnection>, xwindow: xproto::Window) -> Self {
+        let xi_mask = (xinput::XIEventMask::BUTTON_PRESS
+            | xinput::XIEventMask::BUTTON_RELEASE
+            | xinput::XIEventMask::MOTION
+            | xinput::XIEventMask::ENTER
+            | xinput::XIEventMask::LEAVE)
+            .bits();
+        // Grab the Virtual Core Pointer via XI2 with `GrabOwner::OWNER`:
+        // events over our own windows (popup, submenus, owner frame) dispatch
+        // normally while outside clicks arrive on `xwindow` with out-of-bounds
+        // coordinates so `event_processor` can dismiss the popup.
+        let pointer_grabbed = xconn
+            .xcb_connection()
+            .xinput_xi_grab_device(
+                xwindow,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                util::VIRTUAL_CORE_POINTER,
+                xproto::GrabMode::ASYNC,
+                xproto::GrabMode::ASYNC,
+                xinput::GrabOwner::OWNER,
+                &[xi_mask],
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| reply.status == xproto::GrabStatus::SUCCESS);
+        let keyboard_grabbed = xconn
+            .xcb_connection()
+            .grab_keyboard(
+                true,
+                xwindow,
+                x11rb::CURRENT_TIME,
+                xproto::GrabMode::ASYNC,
+                xproto::GrabMode::ASYNC,
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| reply.status == xproto::GrabStatus::SUCCESS);
+        Self { xconn: Arc::clone(xconn), pointer_grabbed, keyboard_grabbed }
+    }
+}
+
+impl Drop for PopupGrabGuard {
+    /// Releases the X grabs and nothing else: no callbacks, no application
+    /// code, no unwinding. A failed release is ignored and only logged at
+    /// debug level, because `Drop` must not fail: the connection is closing
+    /// or the grab is already gone, and either way there is nothing to undo.
+    fn drop(&mut self) {
+        if self.pointer_grabbed {
+            match self
+                .xconn
+                .xcb_connection()
+                .xinput_xi_ungrab_device(x11rb::CURRENT_TIME, util::VIRTUAL_CORE_POINTER)
+            {
+                Ok(cookie) => cookie.ignore_error(),
+                Err(err) => debug!("failed to release the X11 popup pointer grab: {err}"),
+            }
+        }
+        if self.keyboard_grabbed {
+            match self.xconn.xcb_connection().ungrab_keyboard(x11rb::CURRENT_TIME) {
+                Ok(cookie) => cookie.ignore_error(),
+                Err(err) => debug!("failed to release the X11 popup keyboard grab: {err}"),
+            }
+        }
+        if let Err(err) = self.xconn.flush_requests() {
+            debug!("failed to flush the X11 popup grab release: {err}");
         }
     }
 }
@@ -384,6 +478,7 @@ pub struct SharedState {
     pub has_focus: bool,
     // Use `Option` to not apply hittest logic when it was never requested.
     pub cursor_hittest: Option<bool>,
+    pub positioner: WindowPositioner,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -423,6 +518,7 @@ impl SharedState {
             base_size: None,
             has_focus: false,
             cursor_hittest: None,
+            positioner: window_attributes.positioner.unwrap_or_default(),
         })
     }
 }
@@ -439,6 +535,12 @@ pub struct UnownedWindow {
     root: xproto::Window,               // never changes
     #[allow(dead_code)]
     screen_id: i32, // never changes
+    screen_size: (u32, u32),            // never changes
+    window_type: winit_core::window::WindowType, // never changes
+    popup_parent: Option<xproto::Window>, // never changes
+    popup_active: bool,                 // never changes
+    parent_popup: Option<Weak<UnownedWindow>>, // never changes
+    popup_grab: Mutex<Option<PopupGrabGuard>>,
     sync_counter_id: Option<NonZeroU32>, // never changes
     selected_cursor: Mutex<SelectedCursor>,
     cursor_grabbed_mode: Mutex<CursorGrabMode>,
@@ -484,23 +586,54 @@ impl UnownedWindow {
                 )?
             };
 
-        let root = match window_attrs.parent_window() {
-            Some(rwh_06::RawWindowHandle::Xlib(handle)) => handle.window as xproto::Window,
-            Some(rwh_06::RawWindowHandle::Xcb(handle)) => handle.window.get(),
+        let screen_size = (screen.width_in_pixels as u32, screen.height_in_pixels as u32);
+        let window_type = window_attrs.window_type();
+        let is_popup = matches!(window_type, winit_core::window::WindowType::Popup);
+
+        let parent_handle = match window_attrs.parent_window() {
+            Some(rwh_06::RawWindowHandle::Xlib(handle)) => Some(handle.window as xproto::Window),
+            Some(rwh_06::RawWindowHandle::Xcb(handle)) => Some(handle.window.get()),
             Some(raw) => unreachable!("Invalid raw window handle {raw:?} on X11"),
-            None => screen.root,
+            None => None,
         };
+        if is_popup && parent_handle.is_none() {
+            return Err(InvalidInput::new("WindowType::Popup requires a parent window").into());
+        }
+        let popup_parent = if is_popup { parent_handle } else { None };
+        // Popups are override-redirect children of the screen root so they are
+        // never clipped to their parent window's bounds.
+        let root = if is_popup { screen.root } else { parent_handle.unwrap_or(screen.root) };
+
+        let parent_tracked = popup_parent.and_then(|parent_xwindow| {
+            event_loop
+                .windows
+                .borrow()
+                .get(&crate::event_loop::mkwid(parent_xwindow))
+                .and_then(Weak::upgrade)
+        });
+        let parent_popup = parent_tracked.as_ref().and_then(|parent| {
+            (parent.window_type == winit_core::window::WindowType::Popup)
+                .then(|| Arc::downgrade(parent))
+        });
 
         let mut monitors = leap!(xconn.available_monitors());
         let guessed_monitor = if monitors.is_empty() {
             X11MonitorHandle::dummy()
         } else {
-            xconn
-                .query_pointer(root, util::VIRTUAL_CORE_POINTER)
-                .ok()
-                .and_then(|pointer_state| {
-                    let (x, y) = (pointer_state.root_x as i64, pointer_state.root_y as i64);
-
+            let reference_point = popup_parent
+                .and_then(|parent_xwindow| {
+                    xconn
+                        .translate_coords_root(parent_xwindow, screen.root)
+                        .ok()
+                        .map(|coords| (coords.dst_x as i64, coords.dst_y as i64))
+                })
+                .or_else(|| {
+                    xconn.query_pointer(root, util::VIRTUAL_CORE_POINTER).ok().map(
+                        |pointer_state| (pointer_state.root_x as i64, pointer_state.root_y as i64),
+                    )
+                });
+            reference_point
+                .and_then(|(x, y)| {
                     for i in 0..monitors.len() {
                         if monitors[i].rect.contains_point(x, y) {
                             return Some(monitors.swap_remove(i));
@@ -511,7 +644,9 @@ impl UnownedWindow {
                 })
                 .unwrap_or_else(|| monitors.swap_remove(0))
         };
-        let scale_factor = guessed_monitor.scale_factor();
+        let scale_factor = parent_tracked
+            .as_ref()
+            .map_or_else(|| guessed_monitor.scale_factor(), |parent| parent.scale_factor());
 
         info!("Guessed window scale factor: {}", scale_factor);
 
@@ -520,10 +655,10 @@ impl UnownedWindow {
         let min_surface_size: Option<(u32, u32)> =
             window_attrs.min_surface_size.map(|size| size.to_physical::<u32>(scale_factor).into());
 
-        let position =
+        let mut position =
             window_attrs.position.map(|position| position.to_physical::<i32>(scale_factor));
 
-        let dimensions = {
+        let mut dimensions = {
             // x11 only applies constraints when the window is actively resized
             // by the user, so we have to manually apply the initial constraints
             let mut dimensions: (u32, u32) = window_attrs
@@ -543,6 +678,21 @@ impl UnownedWindow {
             debug!("Calculated physical dimensions: {}x{}", dimensions.0, dimensions.1);
             dimensions
         };
+
+        if let Some(parent_xwindow) = popup_parent {
+            let positioner = window_attrs.positioner.unwrap_or_default();
+            let (popup_pos, popup_size) = compute_popup_placement(
+                xconn,
+                screen.root,
+                screen_size,
+                parent_xwindow,
+                &positioner,
+                scale_factor,
+                PhysicalSize::new(dimensions.0, dimensions.1).to_logical::<f64>(scale_factor),
+            );
+            position = Some(PhysicalPosition::new(popup_pos.0, popup_pos.1));
+            dimensions = popup_size;
+        }
 
         // An iterator over the visuals matching screen id combined with their depths.
         let mut all_visuals = screen
@@ -596,7 +746,7 @@ impl UnownedWindow {
 
             aux = aux.event_mask(event_mask).border_pixel(0);
 
-            if x11_attributes.override_redirect {
+            if is_popup || x11_attributes.override_redirect {
                 aux = aux.override_redirect(true as u32);
             }
 
@@ -624,11 +774,17 @@ impl UnownedWindow {
         };
 
         // Figure out the window's parent.
-        let parent = x11_attributes.embed_window.unwrap_or(root);
+        let parent =
+            if is_popup { screen.root } else { x11_attributes.embed_window.unwrap_or(root) };
 
         // finally creating the window
         let xwindow = {
-            let (x, y) = position.map_or((0, 0), Into::into);
+            let (x, y) = position.map_or((0i16, 0i16), |p| {
+                (
+                    p.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    p.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                )
+            });
             let wid = leap!(xconn.xcb_connection().generate_id());
             let result = xconn.xcb_connection().create_window(
                 depth,
@@ -636,8 +792,8 @@ impl UnownedWindow {
                 parent,
                 x,
                 y,
-                dimensions.0.try_into().unwrap(),
-                dimensions.1.try_into().unwrap(),
+                dimensions.0.clamp(1, u16::MAX as u32) as u16,
+                dimensions.1.clamp(1, u16::MAX as u32) as u16,
                 0,
                 xproto::WindowClass::INPUT_OUTPUT,
                 visual,
@@ -666,6 +822,12 @@ impl UnownedWindow {
             visual,
             root,
             screen_id,
+            screen_size,
+            window_type,
+            popup_parent,
+            popup_active: is_popup && window_attrs.active,
+            parent_popup,
+            popup_grab: Mutex::new(None),
             sync_counter_id: None,
             selected_cursor: Default::default(),
             cursor_grabbed_mode: Mutex::new(CursorGrabMode::None),
@@ -745,7 +907,25 @@ impl UnownedWindow {
                 flusher.ignore_error()
             }
 
-            leap!(window.set_window_types(x11_attributes.x11_window_types)).ignore_error();
+            if let Some(parent_xwindow) = window.popup_parent {
+                leap!(xconn.change_property(
+                    window.xwindow,
+                    xproto::Atom::from(xproto::AtomEnum::WM_TRANSIENT_FOR),
+                    xproto::Atom::from(xproto::AtomEnum::WINDOW),
+                    xproto::PropMode::REPLACE,
+                    &[parent_xwindow],
+                ))
+                .ignore_error();
+            }
+
+            let window_types = if is_popup
+                && x11_attributes.x11_window_types == [WindowType::Normal]
+            {
+                vec![if window_attrs.active { WindowType::PopupMenu } else { WindowType::Tooltip }]
+            } else {
+                x11_attributes.x11_window_types
+            };
+            leap!(window.set_window_types(window_types)).ignore_error();
 
             // Set size hints.
             let mut min_surface_size =
@@ -763,6 +943,12 @@ impl UnownedWindow {
             }
 
             let shared_state = window.shared_state.get_mut().unwrap();
+            if is_popup {
+                shared_state.frame_extents = Some(util::FrameExtentsHeuristic {
+                    frame_extents: util::FrameExtents::new(0, 0, 0, 0),
+                    heuristic_path: util::FrameExtentsHeuristicPath::Supported,
+                });
+            }
             shared_state.min_surface_size = min_surface_size.map(Into::into);
             shared_state.max_surface_size = max_surface_size.map(Into::into);
             shared_state.surface_resize_increments = window_attrs.surface_resize_increments;
@@ -864,6 +1050,9 @@ impl UnownedWindow {
                     &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE)
                 ))
                 .ignore_error();
+                if window.popup_active {
+                    window.acquire_popup_grab();
+                }
             }
 
             // Attempt to make keyboard input repeat detectable
@@ -1497,7 +1686,14 @@ impl UnownedWindow {
                 .expect_then_ignore_error("Failed to call `xcb_configure_window`");
             self.xconn.flush_requests().expect("Failed to call XMapRaised");
             shared_state.visibility = Visibility::YesWait;
+            drop(shared_state);
+            if self.popup_active {
+                self.acquire_popup_grab();
+            }
         } else {
+            drop(shared_state);
+            self.release_popup_grab();
+            let mut shared_state = self.shared_state_lock();
             self.xconn
                 .xcb_connection()
                 .unmap_window(self.xwindow)
@@ -1537,11 +1733,86 @@ impl UnownedWindow {
         let extents = self.shared_state_lock().frame_extents.clone();
         if let Some(extents) = extents {
             let (x, y) = self.inner_position_physical();
-            Ok(extents.inner_pos_to_outer(x, y).into())
+            let (outer_x, outer_y) = extents.inner_pos_to_outer(x, y);
+            if let Some(parent_xwindow) = self.popup_parent {
+                let (parent_x, parent_y) = self.popup_parent_origin_physical(parent_xwindow);
+                return Ok(PhysicalPosition::new(outer_x - parent_x, outer_y - parent_y));
+            }
+            Ok((outer_x, outer_y).into())
         } else {
             self.update_cached_frame_extents();
             self.outer_position()
         }
+    }
+
+    pub(crate) fn popup_parent(&self) -> Option<xproto::Window> {
+        self.popup_parent
+    }
+
+    pub(crate) fn is_active_popup(&self) -> bool {
+        self.popup_active
+    }
+
+    pub(crate) fn acquire_popup_grab(&self) {
+        if !self.popup_active {
+            return;
+        }
+        let guard = PopupGrabGuard::acquire(&self.xconn, self.xwindow);
+        *self.popup_grab.lock().unwrap() = Some(guard);
+    }
+
+    pub(crate) fn release_popup_grab(&self) {
+        let had_grab = self.popup_grab.lock().unwrap().take().is_some();
+        if had_grab
+            && let Some(parent) = self.parent_popup.as_ref().and_then(Weak::upgrade)
+            && parent.is_active_popup()
+        {
+            parent.acquire_popup_grab();
+        }
+    }
+
+    pub(crate) fn popup_parent_origin_physical(
+        &self,
+        parent_xwindow: xproto::Window,
+    ) -> (i32, i32) {
+        self.xconn
+            .translate_coords_root(parent_xwindow, self.root)
+            .map(|coords| (i32::from(coords.dst_x), i32::from(coords.dst_y)))
+            .unwrap_or((0, 0))
+    }
+
+    pub fn positioner(&self) -> WindowPositioner {
+        self.shared_state_lock().positioner
+    }
+
+    pub fn set_positioner(&self, positioner: WindowPositioner) {
+        self.shared_state_lock().positioner = positioner;
+        self.apply_positioner();
+    }
+
+    pub(crate) fn apply_positioner(&self) {
+        let Some(parent_xwindow) = self.popup_parent else {
+            return;
+        };
+        let (positioner, scale_factor) = {
+            let state = self.shared_state_lock();
+            (state.positioner, state.last_monitor.scale_factor())
+        };
+        let current_size = self.surface_size().to_logical::<f64>(scale_factor);
+        let ((root_x, root_y), (width, height)) = compute_popup_placement(
+            &self.xconn,
+            self.root,
+            self.screen_size,
+            parent_xwindow,
+            &positioner,
+            scale_factor,
+            current_size,
+        );
+        let aux = xproto::ConfigureWindowAux::new().x(root_x).y(root_y).width(width).height(height);
+        if let Ok(cookie) = self.xconn.xcb_connection().configure_window(self.xwindow, &aux) {
+            cookie.ignore_error();
+        }
+        let _ = self.xconn.flush_requests();
     }
 
     fn inner_position_physical(&self) -> (i32, i32) {
@@ -1594,7 +1865,12 @@ impl UnownedWindow {
 
     #[inline]
     pub fn set_outer_position(&self, position: Position) {
-        let (x, y) = position.to_physical::<i32>(self.scale_factor()).into();
+        let (mut x, mut y) = position.to_physical::<i32>(self.scale_factor()).into();
+        if let Some(parent_xwindow) = self.popup_parent {
+            let (parent_x, parent_y) = self.popup_parent_origin_physical(parent_xwindow);
+            x += parent_x;
+            y += parent_y;
+        }
         self.set_position_physical(x, y);
     }
 
@@ -2329,5 +2605,255 @@ fn cast_size_to_hint(size: Size, scale_factor: f64) -> (i32, i32) {
     match size {
         Size::Physical(size) => cast_physical_size_to_hint(size),
         Size::Logical(size) => size.to_physical::<i32>(scale_factor).into(),
+    }
+}
+
+/// Pure coordinate conversion for X11 popup placement: translates the monitor
+/// clip bounds into parent-relative logical space, delegates to
+/// [`winit_common::positioner::place_window`], and converts back to root-relative
+/// physical pixels.
+fn place_popup_in_root_bounds(
+    parent_origin: (i32, i32),
+    (clip_origin, clip_extent): ((i32, i32), (u32, u32)),
+    positioner: &WindowPositioner,
+    scale_factor: f64,
+    logical_size: LogicalSize<f64>,
+) -> ((i32, i32), (u32, u32)) {
+    let clip_position =
+        PhysicalPosition::new(clip_origin.0 - parent_origin.0, clip_origin.1 - parent_origin.1)
+            .to_logical::<f64>(scale_factor);
+    let clip_size = PhysicalSize::new(clip_extent.0, clip_extent.1).to_logical::<f64>(scale_factor);
+    let (origin_rel_parent, constrained_size) =
+        place_window(positioner, scale_factor, logical_size, (clip_position, clip_size));
+    let rel_phys = origin_rel_parent.to_physical::<i32>(scale_factor);
+    let size_phys = constrained_size.to_physical::<u32>(scale_factor);
+    (
+        (parent_origin.0 + rel_phys.x, parent_origin.1 + rel_phys.y),
+        (size_phys.width.max(1), size_phys.height.max(1)),
+    )
+}
+
+/// Choose the clip rectangle for an X11 popup: pick the monitor containing the
+/// anchor point in root coordinates (GNU `xmenu.c:1415-1468`), falling back to
+/// the first monitor or the X screen size, then intersect with `_NET_WORKAREA`
+/// when present and overlapping.
+fn choose_popup_clip_bounds(
+    anchor_root: (i32, i32),
+    monitors: &[((i32, i32), (u32, u32))],
+    workarea: Option<((i32, i32), (u32, u32))>,
+    screen_size: (u32, u32),
+) -> ((i32, i32), (u32, u32)) {
+    let contains = |((x, y), (w, h)): &((i32, i32), (u32, u32))| {
+        let ax = anchor_root.0 as i64;
+        let ay = anchor_root.1 as i64;
+        ax >= *x as i64
+            && ax < *x as i64 + *w as i64
+            && ay >= *y as i64
+            && ay < *y as i64 + *h as i64
+    };
+    let monitor = monitors
+        .iter()
+        .copied()
+        .find(contains)
+        .or_else(|| monitors.first().copied())
+        .unwrap_or(((0, 0), screen_size));
+    let Some(((wx, wy), (ww, wh))) = workarea else {
+        return monitor;
+    };
+    let ((mx, my), (mw, mh)) = monitor;
+    let left = (mx as i64).max(wx as i64);
+    let top = (my as i64).max(wy as i64);
+    let right = (mx as i64 + mw as i64).min(wx as i64 + ww as i64);
+    let bottom = (my as i64 + mh as i64).min(wy as i64 + wh as i64);
+    if right > left && bottom > top {
+        ((left as i32, top as i32), ((right - left) as u32, (bottom - top) as u32))
+    } else {
+        monitor
+    }
+}
+
+/// Query `_NET_WORKAREA` for the active desktop on `root` (or `None` when no
+/// EWMH window manager publishes it, e.g. bare Xvfb).
+fn query_root_workarea(
+    xconn: &XConnection,
+    root: xproto::Window,
+) -> Option<((i32, i32), (u32, u32))> {
+    let atoms = xconn.atoms();
+    let desktop = xconn
+        .get_property::<u32>(root, atoms[_NET_CURRENT_DESKTOP], xproto::AtomEnum::CARDINAL.into())
+        .ok()
+        .and_then(|vals| vals.first().copied())
+        .unwrap_or(0) as usize;
+    let values = xconn
+        .get_property::<u32>(root, atoms[_NET_WORKAREA], xproto::AtomEnum::CARDINAL.into())
+        .ok()?;
+    let base = desktop.checked_mul(4)?;
+    let slice = values.get(base..base + 4).or_else(|| values.get(0..4))?;
+    if slice[2] == 0 || slice[3] == 0 {
+        return None;
+    }
+    Some(((slice[0] as i32, slice[1] as i32), (slice[2], slice[3])))
+}
+
+/// Computes an anchored X11 popup's root-relative physical position and size
+/// using [`winit_common::positioner::place_window`], clipped to the workarea
+/// of the monitor containing the anchor point (GNU `xmenu.c:1415-1468`,
+/// falling back to the X screen bounds when RandR has no real outputs).
+fn compute_popup_placement(
+    xconn: &XConnection,
+    root: xproto::Window,
+    screen_size: (u32, u32),
+    parent_xwindow: xproto::Window,
+    positioner: &WindowPositioner,
+    scale_factor: f64,
+    logical_size: LogicalSize<f64>,
+) -> ((i32, i32), (u32, u32)) {
+    let parent_origin = xconn
+        .translate_coords_root(parent_xwindow, root)
+        .map(|coords| (i32::from(coords.dst_x), i32::from(coords.dst_y)))
+        .unwrap_or((0, 0));
+    let (anchor_pos, anchor_size) = positioner.anchor_rect;
+    let anchor_phys = anchor_pos.to_physical::<i32>(scale_factor);
+    let anchor_size_phys = anchor_size.to_physical::<i32>(scale_factor);
+    let anchor_root = (
+        parent_origin.0 + anchor_phys.x + anchor_size_phys.width / 2,
+        parent_origin.1 + anchor_phys.y + anchor_size_phys.height / 2,
+    );
+    let monitors: Vec<((i32, i32), (u32, u32))> = xconn
+        .available_monitors()
+        .ok()
+        .map(|list| list.into_iter().filter(|m| !m.is_dummy()).map(|m| m.rect.bounds()).collect())
+        .unwrap_or_default();
+    let workarea = query_root_workarea(xconn, root);
+    let clip_bounds = choose_popup_clip_bounds(anchor_root, &monitors, workarea, screen_size);
+    place_popup_in_root_bounds(parent_origin, clip_bounds, positioner, scale_factor, logical_size)
+}
+
+#[cfg(test)]
+mod popup_placement_tests {
+    use dpi::{LogicalPosition, LogicalSize, Position, Size};
+    use winit_core::window::{
+        WindowAnchor, WindowConstraintAdjustment, WindowGravity, WindowPositioner,
+    };
+
+    use super::{choose_popup_clip_bounds, place_popup_in_root_bounds};
+
+    #[test]
+    fn places_popup_at_anchor_relative_to_parent_in_root_space() {
+        let positioner = WindowPositioner::new(
+            WindowAnchor::TopLeft,
+            (
+                Position::Logical(LogicalPosition::new(450.0, 320.0)),
+                Size::Logical(LogicalSize::new(1.0, 1.0)),
+            ),
+            Position::Logical(LogicalPosition::new(0.0, 0.0)),
+            WindowGravity::BottomRight,
+            WindowConstraintAdjustment::SLIDE_X
+                | WindowConstraintAdjustment::SLIDE_Y
+                | WindowConstraintAdjustment::RESIZE_Y,
+        );
+        let (pos, size) = place_popup_in_root_bounds(
+            (100, 50),
+            ((0, 0), (1280, 800)),
+            &positioner,
+            1.0,
+            LogicalSize::new(180.0, 120.0),
+        );
+        assert_eq!(pos, (550, 370));
+        assert_eq!(size, (180, 120));
+    }
+
+    #[test]
+    fn slides_and_allows_extending_past_parent_within_monitor_bounds() {
+        // Parent frame is 800x600 at (100, 50); click near its bottom-right edge at (760, 560)
+        // extends past parent (to x=940, y=680) without sliding because monitor is 1280x800.
+        let positioner = WindowPositioner::new(
+            WindowAnchor::TopLeft,
+            (
+                Position::Logical(LogicalPosition::new(760.0, 560.0)),
+                Size::Logical(LogicalSize::new(1.0, 1.0)),
+            ),
+            Position::Logical(LogicalPosition::new(0.0, 0.0)),
+            WindowGravity::BottomRight,
+            WindowConstraintAdjustment::SLIDE_X | WindowConstraintAdjustment::SLIDE_Y,
+        );
+        let (pos, size) = place_popup_in_root_bounds(
+            (100, 50),
+            ((0, 0), (1280, 800)),
+            &positioner,
+            1.0,
+            LogicalSize::new(180.0, 120.0),
+        );
+        assert_eq!(pos, (860, 610));
+        assert_eq!(size, (180, 120));
+
+        // Near the monitor's right/bottom edge, SLIDE keeps the popup onscreen.
+        let (clamped_pos, clamped_size) = place_popup_in_root_bounds(
+            (400, 200),
+            ((0, 0), (1280, 800)),
+            &positioner,
+            1.0,
+            LogicalSize::new(180.0, 120.0),
+        );
+        assert_eq!(clamped_pos, (1100, 680));
+        assert_eq!(clamped_size, (180, 120));
+    }
+
+    #[test]
+    fn applies_scale_factor_when_converting_positioner_to_physical_root_coords() {
+        let positioner = WindowPositioner::new(
+            WindowAnchor::BottomLeft,
+            (
+                Position::Logical(LogicalPosition::new(20.0, 10.0)),
+                Size::Logical(LogicalSize::new(40.0, 20.0)),
+            ),
+            Position::Logical(LogicalPosition::new(0.0, 0.0)),
+            WindowGravity::BottomRight,
+            WindowConstraintAdjustment::SLIDE_X | WindowConstraintAdjustment::SLIDE_Y,
+        );
+        let (pos, size) = place_popup_in_root_bounds(
+            (200, 100),
+            ((0, 0), (2560, 1600)),
+            &positioner,
+            2.0,
+            LogicalSize::new(100.0, 50.0),
+        );
+        // Logical anchor bottom-left = (20, 30) -> physical (40, 60) + parent (200, 100) = (240,
+        // 160).
+        assert_eq!(pos, (240, 160));
+        assert_eq!(size, (200, 100));
+    }
+
+    #[test]
+    fn chooses_monitor_under_anchor_and_intersects_with_workarea() {
+        let monitors = [((0, 0), (1920, 1080)), ((1920, 0), (1920, 1080))];
+        // Desktop workarea leaves 32px top panel and 48px bottom taskbar across both monitors.
+        let workarea = Some(((0, 32), (3840, 1000)));
+        // Frame straddles from x=1200 on monitor 0 into monitor 1; click is at anchor x=2200
+        // (monitor 1), y=1000 (near bottom edge).
+        let clip = choose_popup_clip_bounds((2200, 1000), &monitors, workarea, (3840, 1080));
+        assert_eq!(clip, ((1920, 32), (1920, 1000)));
+
+        // Popup placed near bottom of monitor 1 slides up to clear the 48px taskbar (y <= 1032)
+        // and stays on monitor 1 (x >= 1920), never sliding onto monitor 0.
+        let positioner = WindowPositioner::new(
+            WindowAnchor::TopLeft,
+            (
+                Position::Logical(LogicalPosition::new(1000.0, 980.0)),
+                Size::Logical(LogicalSize::new(1.0, 1.0)),
+            ),
+            Position::Logical(LogicalPosition::new(0.0, 0.0)),
+            WindowGravity::BottomRight,
+            WindowConstraintAdjustment::SLIDE_X | WindowConstraintAdjustment::SLIDE_Y,
+        );
+        let (pos, size) = place_popup_in_root_bounds(
+            (1200, 20),
+            clip,
+            &positioner,
+            1.0,
+            LogicalSize::new(200.0, 120.0),
+        );
+        assert_eq!(pos, (2200, 912));
+        assert_eq!(size, (200, 120));
     }
 }
