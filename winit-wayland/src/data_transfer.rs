@@ -4,13 +4,16 @@ use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, Cursor, ErrorKind, Write};
 use std::ops::{BitOr, Deref};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::{fmt, mem};
 
+use calloop::timer::{TimeoutAction, Timer};
 use calloop::PostAction;
 use dpi::{LogicalPosition, PhysicalPosition};
 use foldhash::{HashMap, HashSet};
+use rustix::fs::{OFlags, fcntl_setfl};
 use rustix::pipe::{self, PipeFlags};
 use sctk::compositor::Surface;
 use sctk::data_device_manager::data_device::{DataDeviceData, DataDeviceHandler};
@@ -41,6 +44,7 @@ use winit_core::data_transfer::{
     DataTransfer, DataTransferId, DataTransferSend, SendData, TransferType, TypeHint, TypedData,
 };
 use winit_core::error::{NotSupportedError, TransferError, UnknownTransfer,FetchError};
+use crate::{Selection, SelectionError, SelectionOwnership, SelectionToken};
 use winit_core::event::WindowEvent;
 use winit_core::event_loop::{AsyncRequestSerial, DndAction, DragIcon};
 use winit_core::icon::RgbaIcon;
@@ -445,15 +449,124 @@ impl Session<'_> {
     }
 }
 
+/// Inactivity and hard deadlines for one outgoing selection transfer.
+///
+/// A reader that stops draining a pipe must never block the display thread:
+/// writes are non-blocking and the transfer is dropped when either deadline
+/// passes.
+const SEND_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+const SEND_TOTAL_TIMEOUT: Duration = Duration::from_millis(4_500);
+
+/// One outgoing selection source this process created.
+struct SourceEntry<S> {
+    token: SelectionToken,
+    /// Private MIME the compositor echoes in the focused seat's selection
+    /// offer when it accepted this source. It confirms a store without a
+    /// compositor round trip.
+    marker: String,
+    seat: ObjectId,
+    source: S,
+    data: Box<dyn DataTransferSend>,
+}
+
+/// The current and candidate outgoing sources for one selection.
+///
+/// `current` is the source the compositor's echoed offer last confirmed.
+/// `pending` is a newer store awaiting that echo. A rejected candidate leaves
+/// `current` intact and destroys only the candidate; only `cancelled` clears
+/// `current`.
+struct SelectionSlot<S> {
+    current: Option<SourceEntry<S>>,
+    pending: Option<SourceEntry<S>>,
+}
+
+impl<S> Default for SelectionSlot<S> {
+    fn default() -> Self {
+        Self { current: None, pending: None }
+    }
+}
+
+impl<S> std::fmt::Debug for SelectionSlot<S> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectionSlot")
+            .field("current", &self.current.as_ref().map(|entry| entry.token))
+            .field("pending", &self.pending.as_ref().map(|entry| entry.token))
+            .finish()
+    }
+}
+
+impl<S> SelectionSlot<S> {
+    fn token(&self) -> Option<SelectionToken> {
+        self.pending.as_ref().or(self.current.as_ref()).map(|entry| entry.token)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.current.is_none() && self.pending.is_none()
+    }
+
+    fn seat(&self) -> Option<&ObjectId> {
+        self.pending.as_ref().or(self.current.as_ref()).map(|entry| &entry.seat)
+    }
+
+    fn data_mut(&mut self, matches: impl Fn(&S) -> bool) -> Option<&mut dyn DataTransferSend> {
+        if let Some(entry) = self.pending.as_mut().filter(|entry| matches(&entry.source)) {
+            return Some(&mut *entry.data);
+        }
+        let entry = self.current.as_mut().filter(|entry| matches(&entry.source))?;
+        Some(&mut *entry.data)
+    }
+
+    fn cancel(&mut self, matches: impl Fn(&S) -> bool) -> bool {
+        let pending = self.pending.as_ref().is_some_and(|entry| matches(&entry.source));
+        if pending {
+            self.pending = None;
+        }
+        let current = self.current.as_ref().is_some_and(|entry| matches(&entry.source));
+        if current {
+            self.current = None;
+        }
+        pending || current
+    }
+
+    fn clear(&mut self) {
+        self.pending = None;
+        self.current = None;
+    }
+
+    /// Promote the candidate whose marker the compositor echoed.
+    ///
+    /// An echo that does not name the candidate proves nothing: the compositor
+    /// may not have processed the store yet, and a selection offer is not a
+    /// liveness signal for this process's own source. Only the source's
+    /// `cancelled` event clears an entry (GNU `pgtkselect.c:236-243`), so
+    /// ownership can never be inferred from an incoming offer.
+    fn reconcile(&mut self, mimes: Option<&[String]>) {
+        let Some(mimes) = mimes else { return };
+        let Some(pending) = self.pending.as_ref() else {
+            return;
+        };
+        if mimes.iter().any(|mime| mime == &pending.marker) {
+            let pending = self.pending.take().expect("pending entry exists");
+            self.current = Some(pending);
+        }
+    }
+}
+
+fn marker_mime(token: SelectionToken) -> String {
+    format!("application/x-neomacs-selection-owner-{}-{}", std::process::id(), token.0)
+}
+
 #[derive(Debug, Default)]
 pub struct DataTransferState {
     drags: HashMap<ObjectId, DragSession>,
     clipboards: HashMap<ObjectId, ClipboardSession>,
     primary_selections: HashMap<ObjectId, ClipboardSession>,
     send_drag: Option<DragSource>,
-    send_clipboard: Option<ClipboardSource>,
-    send_primary_selection: Option<PrimarySelectionSource>,
+    clipboard_selection: SelectionSlot<CopyPasteSource>,
+    primary_selection: SelectionSlot<SctkPrimarySelectionSource>,
     clipboard_serial: u32,
+    next_selection_token: u64,
 }
 
 impl DataTransferState {
@@ -482,10 +595,7 @@ impl DataTransferState {
             return Some(drag.data.as_mut());
         }
 
-        self.send_clipboard
-            .as_mut()
-            .filter(|clipboard| clipboard.data_source.inner() == source)
-            .map(|clipboard| &mut *clipboard.data)
+        self.clipboard_selection.data_mut(|candidate| candidate.inner() == source)
     }
 }
 
@@ -585,44 +695,82 @@ where
 }
 
 impl WinitState {
+    /// Serve one `send` request without ever blocking the display thread.
+    ///
+    /// The pipe is non-blocking and the transfer is dropped when no byte moves
+    /// for `SEND_IDLE_TIMEOUT` or the whole transfer exceeds
+    /// `SEND_TOTAL_TIMEOUT`. `SendData::SharedBytes` lets a source serve the
+    /// same allocation to several requestors without cloning it.
     fn write_send_data(&self, mime: MimeType, send_data: SendData, fd: WritePipe) {
-        let mut encoder = match send_data {
-            SendData::Uris(strings) => Cursor::new(encode_uri_list(strings)),
+        let mut encoder: Box<dyn BufRead> = match send_data {
+            SendData::Uris(strings) => Box::new(Cursor::new(encode_uri_list(strings))),
             SendData::String(str) => match mime.parse_charset() {
-                Ok(Charset::Utf8) => Cursor::new(str.into_bytes()),
+                Ok(Charset::Utf8) => Box::new(Cursor::new(str.into_bytes())),
                 Err(e) => {
                     tracing::error!("{e}");
                     return;
                 },
             },
-            SendData::Bytes(binary) => Cursor::new(binary),
+            SendData::Bytes(binary) => Box::new(Cursor::new(binary)),
+            SendData::SharedBytes(binary) => Box::new(Cursor::new(binary)),
             _ => return,
         };
 
-        let _ = self.loop_handle.insert_source(fd, move |_, file, _| {
+        if let Err(error) = rustix::fs::fcntl_getfl(fd.as_fd())
+            .and_then(|flags| fcntl_setfl(fd.as_fd(), flags | OFlags::NONBLOCK))
+        {
+            tracing::warn!(%error, "cannot make the selection pipe non-blocking");
+            return;
+        }
+
+        let started = Instant::now();
+        let mut last_progress = started;
+        let Ok(writer_token) = self.loop_handle.insert_source(fd, move |_, file, _| {
+            if started.elapsed() >= SEND_TOTAL_TIMEOUT
+                || last_progress.elapsed() >= SEND_IDLE_TIMEOUT
+            {
+                return PostAction::Remove;
+            }
+
             // SAFETY: We only mutate `file` in-place and do not replace and drop it.
             let file = unsafe { file.get_mut() };
             loop {
                 let Ok(encoded_bytes) = encoder.fill_buf() else {
                     return PostAction::Remove;
                 };
+                if encoded_bytes.is_empty() {
+                    return PostAction::Remove;
+                }
 
                 match file.write(encoded_bytes) {
-                    Ok(0) => {
-                        break PostAction::Remove;
-                    },
+                    Ok(0) => return PostAction::Remove,
                     Ok(consumed) => {
                         encoder.consume(consumed);
+                        last_progress = Instant::now();
                     },
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        break PostAction::Continue;
+                        return PostAction::Continue;
                     },
-                    Err(_) => {
-                        break PostAction::Remove;
-                    },
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return PostAction::Remove,
                 }
             }
-        });
+        }) else {
+            return;
+        };
+
+        // A reader that stops draining the pipe produces no further readiness
+        // events, so the callback's own deadlines never run. This timer
+        // removes the registered writer at the hard deadline regardless; a
+        // transfer that already finished makes the removal a no-op.
+        let loop_handle = self.loop_handle.clone();
+        let _ = self.loop_handle.insert_source(
+            Timer::from_duration(SEND_TOTAL_TIMEOUT),
+            move |_, _, _| {
+                loop_handle.remove(writer_token);
+                TimeoutAction::Drop
+            },
+        );
     }
 }
 
@@ -661,8 +809,11 @@ impl DataSourceHandler for WinitState {
     }
 
     fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
-        let send_clipboard = &mut self.data_transfer_state.send_clipboard;
-        if send_clipboard.take_if(|clipboard| clipboard.data_source.inner() == source).is_some() {
+        if self
+            .data_transfer_state
+            .clipboard_selection
+            .cancel(|candidate| candidate.inner() == source)
+        {
             return;
         }
 
@@ -746,18 +897,6 @@ impl ClipboardSession {
     }
 }
 
-#[derive(Debug)]
-struct ClipboardSource {
-    data_source: CopyPasteSource,
-    data: Box<dyn DataTransferSend>,
-}
-
-#[derive(Debug)]
-struct PrimarySelectionSource {
-    data_source: SctkPrimarySelectionSource,
-    data: Box<dyn DataTransferSend>,
-}
-
 impl DataTransferState {
     fn clipboard_id(&self) -> Option<DataTransferId> {
         self.clipboards.values().next().map(|clipboard| clipboard.data.transfer_id())
@@ -768,7 +907,178 @@ impl DataTransferState {
     }
 }
 
+fn selection_transfer_error(error: SelectionError) -> TransferError {
+    match error {
+        SelectionError::NotSupported => {
+            TransferError::NotSupported(NotSupportedError::new("selection is not supported"))
+        },
+        SelectionError::NoFocus => TransferError::NotSupported(NotSupportedError::new(
+            "no focused seat has an input serial",
+        )),
+        SelectionError::Io(error) => TransferError::Os(os_error!(error)),
+    }
+}
+
 impl WinitState {
+    /// The seat with the most recent keyboard focus whose window still
+    /// exists. One decision is shared by snapshots, stores and disowns.
+    pub(crate) fn focused_seat_entry(&self) -> Option<(ObjectId, &crate::seat::WinitSeatState)> {
+        let windows = self.windows.borrow();
+        self.seats
+            .iter()
+            .filter_map(|(seat_id, seat)| {
+                let (window_id, order) = seat.keyboard_focus()?;
+                windows.contains_key(&window_id).then_some((order, seat_id, seat))
+            })
+            .max_by_key(|(order, _, _)| *order)
+            .map(|(_, seat_id, seat)| (seat_id.clone(), seat))
+    }
+
+    fn allocate_selection_token(&mut self) -> SelectionToken {
+        let token = self.data_transfer_state.next_selection_token.wrapping_add(1).max(1);
+        self.data_transfer_state.next_selection_token = token;
+        SelectionToken(token)
+    }
+
+    /// Reconcile the outgoing source slot with the selection the compositor
+    /// echoed for `seat`. Only the seat that owns the source may decide it.
+    fn reconcile_selection(
+        &mut self,
+        selection: Selection,
+        seat: &ObjectId,
+        mimes: Option<&[String]>,
+    ) {
+        match selection {
+            Selection::Clipboard => {
+                let slot = &mut self.data_transfer_state.clipboard_selection;
+                if slot.seat() == Some(seat) {
+                    slot.reconcile(mimes);
+                }
+            },
+            Selection::Primary => {
+                let slot = &mut self.data_transfer_state.primary_selection;
+                if slot.seat() == Some(seat) {
+                    slot.reconcile(mimes);
+                }
+            },
+        }
+    }
+
+    /// Ownership is a property of this process's outgoing source, never of an
+    /// incoming offer. An awaiting candidate is reported as owned until the
+    /// compositor's echo decides it.
+    pub(crate) fn selection_ownership(&self, selection: Selection) -> SelectionOwnership {
+        let token = match selection {
+            Selection::Clipboard => self.data_transfer_state.clipboard_selection.token(),
+            Selection::Primary => self.data_transfer_state.primary_selection.token(),
+        };
+        if let Some(token) = token {
+            return SelectionOwnership::Owned(token);
+        }
+
+        let Some((_, seat)) = self.focused_seat_entry() else {
+            return SelectionOwnership::Unobservable;
+        };
+        let has_offer = match selection {
+            Selection::Clipboard => seat
+                .data_device()
+                .and_then(|device| device.inner().data::<DataDeviceData>())
+                .and_then(|data| data.selection_offer())
+                .is_some(),
+            Selection::Primary => seat
+                .primary_selection_device()
+                .and_then(|device| device.inner().data::<PrimarySelectionDeviceData>())
+                .and_then(|data| data.selection_offer())
+                .is_some(),
+        };
+        if has_offer { SelectionOwnership::Foreign } else { SelectionOwnership::None }
+    }
+
+    /// Store `send_data` as `selection` and return the candidate's token.
+    ///
+    /// The previous source is kept until the compositor's echoed offer names
+    /// the candidate marker; a rejected candidate leaves the previous source
+    /// and its cached text intact.
+    pub(crate) fn set_selection(
+        &mut self,
+        selection: Selection,
+        queue_handle: &QueueHandle<Self>,
+        send_data: Box<dyn DataTransferSend>,
+    ) -> Result<SelectionToken, SelectionError> {
+        let (seat_id, serial) = self
+            .focused_seat_entry()
+            .and_then(|(seat_id, seat)| seat.latest_serial().map(|serial| (seat_id, serial)))
+            .ok_or(SelectionError::NoFocus)?;
+
+        let token = self.allocate_selection_token();
+        let marker = marker_mime(token);
+        let mut mime_types: Vec<MimeType> =
+            send_data.available_types().into_iter().flat_map(MimeType::from_dyn).collect();
+        mime_types.push(MimeType::parse(marker.clone()));
+
+        match selection {
+            Selection::Clipboard => {
+                let manager =
+                    self.data_device_manager_state.as_ref().ok_or(SelectionError::NotSupported)?;
+                let seat = self.seats.get(&seat_id).ok_or(SelectionError::NoFocus)?;
+                let device = seat.data_device().ok_or(SelectionError::NotSupported)?;
+                let source = manager.create_copy_paste_source(queue_handle, mime_types);
+                source.set_selection(device, serial);
+                self.data_transfer_state.clipboard_selection.pending =
+                    Some(SourceEntry { token, marker, seat: seat_id, source, data: send_data });
+            },
+            Selection::Primary => {
+                let manager = self
+                    .primary_selection_manager_state
+                    .as_ref()
+                    .ok_or(SelectionError::NotSupported)?;
+                let seat = self.seats.get(&seat_id).ok_or(SelectionError::NoFocus)?;
+                let device = seat.primary_selection_device().ok_or(SelectionError::NotSupported)?;
+                let source = manager.create_selection_source(queue_handle, mime_types);
+                source.set_selection(device, serial);
+                self.data_transfer_state.primary_selection.pending =
+                    Some(SourceEntry { token, marker, seat: seat_id, source, data: send_data });
+            },
+        }
+
+        Ok(token)
+    }
+
+    /// Disown `selection` only when this process owns it.
+    ///
+    /// Returns whether a selection was released. Disowning a selection another
+    /// client owns is a no-op, as in GNU `pgtkselect.c:1702-1704`.
+    pub(crate) fn clear_selection(&mut self, selection: Selection) -> Result<bool, SelectionError> {
+        let owned = match selection {
+            Selection::Clipboard => !self.data_transfer_state.clipboard_selection.is_empty(),
+            Selection::Primary => !self.data_transfer_state.primary_selection.is_empty(),
+        };
+        if !owned {
+            return Ok(false);
+        }
+
+        let (seat_id, serial) = self
+            .focused_seat_entry()
+            .and_then(|(seat_id, seat)| seat.latest_serial().map(|serial| (seat_id, serial)))
+            .ok_or(SelectionError::NoFocus)?;
+
+        match selection {
+            Selection::Clipboard => {
+                if let Some(device) = self.seats.get(&seat_id).and_then(|seat| seat.data_device()) {
+                    device.unset_selection(serial);
+                }
+                self.data_transfer_state.clipboard_selection.clear();
+            },
+            Selection::Primary => {
+                // The primary protocol has no portable "set NULL"; destroying
+                // the source releases the selection.
+                self.data_transfer_state.primary_selection.clear();
+            },
+        }
+
+        Ok(true)
+    }
+
     pub(crate) fn clipboard(&self) -> Result<Option<DataTransferId>, TransferError> {
         self.data_device_manager_state.as_ref().ok_or(NotSupportedError::new(
             "Tried to read the clipboard, but data device not enabled",
@@ -782,53 +1092,13 @@ impl WinitState {
         queue_handle: &QueueHandle<Self>,
         send_data: Box<dyn DataTransferSend>,
     ) -> Result<(), TransferError> {
-        let data_device_manager = self.data_device_manager_state.as_ref().ok_or(
-            NotSupportedError::new("Tried to set the clipboard, but data device not enabled"),
-        )?;
-
-        let mime_types = send_data.available_types().into_iter().flat_map(MimeType::from_dyn);
-
-        let data_source = data_device_manager.create_copy_paste_source(queue_handle, mime_types);
-
-        let (data_device, serial) = self
-            .seats
-            .values()
-            .find_map(|seat| Some((seat.data_device()?, seat.latest_serial()?)))
-            .ok_or(NotSupportedError::new(
-                "Tried to set the clipboard, but no seat has received input",
-            ))?;
-
-        data_source.set_selection(data_device, serial);
-
-        self.data_transfer_state.send_clipboard =
-            Some(ClipboardSource { data_source, data: send_data });
-
-        Ok(())
+        self.set_selection(Selection::Clipboard, queue_handle, send_data)
+            .map(|_| ())
+            .map_err(selection_transfer_error)
     }
 
-    /// Disown the clipboard: destroy this process's source and tell the
-    /// compositor that the selection has no owner.
-    ///
-    /// Setting an empty selection is a different operation; this mirrors
-    /// `wl_data_device.set_selection(None, serial)`.
     pub(crate) fn clear_clipboard(&mut self) -> Result<(), TransferError> {
-        self.data_device_manager_state.as_ref().ok_or(NotSupportedError::new(
-            "Tried to clear the clipboard, but data device not enabled",
-        ))?;
-
-        let (data_device, serial) = self
-            .seats
-            .values()
-            .find_map(|seat| Some((seat.data_device()?, seat.latest_serial()?)))
-            .ok_or(NotSupportedError::new(
-                "Tried to clear the clipboard, but no seat has received input",
-            ))?;
-
-        data_device.unset_selection(serial);
-        // Dropping the source destroys it, so no `cancelled` event is owed.
-        self.data_transfer_state.send_clipboard = None;
-
-        Ok(())
+        self.clear_selection(Selection::Clipboard).map(|_| ()).map_err(selection_transfer_error)
     }
 
     pub(crate) fn primary_selection(&self) -> Result<Option<DataTransferId>, TransferError> {
@@ -844,28 +1114,9 @@ impl WinitState {
         queue_handle: &QueueHandle<Self>,
         send_data: Box<dyn DataTransferSend>,
     ) -> Result<(), TransferError> {
-        let manager = self.primary_selection_manager_state.as_ref().ok_or(
-            NotSupportedError::new("Tried to set the primary selection, but it is not supported"),
-        )?;
-
-        let mime_types = send_data.available_types().into_iter().flat_map(MimeType::from_dyn);
-
-        let data_source = manager.create_selection_source(queue_handle, mime_types);
-
-        let (device, serial) = self
-            .seats
-            .values()
-            .find_map(|seat| Some((seat.primary_selection_device()?, seat.latest_serial()?)))
-            .ok_or(NotSupportedError::new(
-                "Tried to set the primary selection, but no seat has received input",
-            ))?;
-
-        data_source.set_selection(device, serial);
-
-        self.data_transfer_state.send_primary_selection =
-            Some(PrimarySelectionSource { data_source, data: send_data });
-
-        Ok(())
+        self.set_selection(Selection::Primary, queue_handle, send_data)
+            .map(|_| ())
+            .map_err(selection_transfer_error)
     }
 }
 
@@ -1297,28 +1548,31 @@ impl DataDeviceHandler for WinitState {
         *serial = serial.wrapping_add(1);
         let serial = *serial;
 
-        let offer = data_device.data::<DataDeviceData>().and_then(|data| data.selection_offer());
-        let Some(offer) = offer else {
-            self.data_transfer_state.clipboards.remove(&device);
-            return;
-        };
-
         let Some(seat) = self.seats.iter().find_map(|(seat, state)| {
             (state.data_device()?.inner() == data_device).then(|| seat.clone())
         }) else {
             return;
         };
 
+        let offer = data_device.data::<DataDeviceData>().and_then(|data| data.selection_offer());
+        let Some(offer) = offer else {
+            self.data_transfer_state.clipboards.remove(&device);
+            self.reconcile_selection(Selection::Clipboard, &seat, None);
+            return;
+        };
+
+        let mimes = offer.with_mime_types(|types| types.to_vec());
         let session = ClipboardSession {
             data: offer.with_mime_types(|types| {
                 DataOffer::new(types, make_data_transfer_id(offer.inner().id(), serial))
             }),
             offer: SelectionOffer::Clipboard(offer),
-            seat,
+            seat: seat.clone(),
             fetches: HashSet::default(),
         };
 
         self.data_transfer_state.clipboards.insert(device, session);
+        self.reconcile_selection(Selection::Clipboard, &seat, Some(&mimes));
     }
 
     fn drop_performed(
@@ -1359,22 +1613,26 @@ impl PrimarySelectionDeviceHandler for WinitState {
         let Some(data) = device.data::<PrimarySelectionDeviceData>() else {
             return;
         };
+        let seat = data.seat().id();
 
         let Some(offer) = data.selection_offer() else {
             self.data_transfer_state.primary_selections.remove(&device_id);
+            self.reconcile_selection(Selection::Primary, &seat, None);
             return;
         };
 
+        let mimes = offer.with_mime_types(|types| types.to_vec());
         let session = ClipboardSession {
             data: offer.with_mime_types(|types| {
                 DataOffer::new(types, make_data_transfer_id(device_id.clone(), serial))
             }),
             offer: SelectionOffer::Primary(offer),
-            seat: data.seat().id(),
+            seat: seat.clone(),
             fetches: HashSet::default(),
         };
 
         self.data_transfer_state.primary_selections.insert(device_id, session);
+        self.reconcile_selection(Selection::Primary, &seat, Some(&mimes));
     }
 }
 
@@ -1387,18 +1645,16 @@ impl PrimarySelectionSourceHandler for WinitState {
         mime: String,
         fd: WritePipe,
     ) {
-        let Some(primary) = self
+        let mime = MimeType::parse(mime);
+        let Some(data) = self
             .data_transfer_state
-            .send_primary_selection
-            .as_ref()
-            .filter(|primary| primary.data_source.inner() == source)
+            .primary_selection
+            .data_mut(|candidate| candidate.inner() == source)
         else {
             return;
         };
 
-        let mime = MimeType::parse(mime);
-
-        let Some(send_data) = primary.data.data_for_type(&mime) else {
+        let Some(send_data) = data.data_for_type(&mime) else {
             return;
         };
 
@@ -1411,8 +1667,98 @@ impl PrimarySelectionSourceHandler for WinitState {
         _: &QueueHandle<Self>,
         source: &ZwpPrimarySelectionSourceV1,
     ) {
-        self.data_transfer_state
-            .send_primary_selection
-            .take_if(|primary| primary.data_source.inner() == source);
+        self.data_transfer_state.primary_selection.cancel(|candidate| candidate.inner() == source);
+    }
+}
+
+#[cfg(test)]
+mod selection_slot_tests {
+    use std::os::unix::net::UnixStream;
+
+    use sctk::reexports::client::backend::ObjectId;
+    use wayland_client::{Connection, Proxy};
+    use winit_core::data_transfer::DataTransferSendBuilder;
+
+    use super::{SelectionSlot, SourceEntry, marker_mime};
+    use crate::SelectionToken;
+
+    fn seat_id() -> ObjectId {
+        let (client, _server) = UnixStream::pair().expect("socketpair");
+        let connection = Connection::from_socket(client).expect("connection");
+        connection.display().id()
+    }
+
+    fn entry(token: u64, seat: &ObjectId) -> SourceEntry<SelectionToken> {
+        let token = SelectionToken(token);
+        SourceEntry {
+            token,
+            marker: marker_mime(token),
+            seat: seat.clone(),
+            source: token,
+            data: DataTransferSendBuilder::new(Vec::<u8>::new()).build(),
+        }
+    }
+
+    fn echo(tokens: &[u64]) -> Vec<String> {
+        tokens.iter().map(|token| marker_mime(SelectionToken(*token))).collect()
+    }
+
+    #[test]
+    fn confirmed_candidate_promotes_and_replaces_the_previous_owner() {
+        let seat = seat_id();
+        let mut slot = SelectionSlot::default();
+        slot.current = Some(entry(1, &seat));
+        slot.pending = Some(entry(2, &seat));
+
+        slot.reconcile(Some(&echo(&[2])));
+
+        assert_eq!(slot.current.as_ref().map(|entry| entry.token.0), Some(2));
+        assert!(slot.pending.is_none());
+    }
+
+    #[test]
+    fn echo_for_the_previous_owner_never_destroys_the_candidate() {
+        let seat = seat_id();
+        let mut slot = SelectionSlot::default();
+        slot.current = Some(entry(1, &seat));
+        slot.pending = Some(entry(2, &seat));
+
+        // The compositor still services source 1. Source 2 is unconfirmed,
+        // not disproven: destroy-before-accept would lose a store the
+        // compositor may apply after this echo.
+        slot.reconcile(Some(&echo(&[1])));
+
+        assert_eq!(slot.current.as_ref().map(|entry| entry.token.0), Some(1));
+        assert_eq!(slot.pending.as_ref().map(|entry| entry.token.0), Some(2));
+    }
+
+    #[test]
+    fn echo_without_our_marker_never_clears_ownership() {
+        let seat = seat_id();
+        let mut slot = SelectionSlot::default();
+        slot.current = Some(entry(1, &seat));
+
+        // An incoming offer is not a liveness signal for our own source;
+        // only its `cancelled` event proves a foreign takeover.
+        slot.reconcile(Some(&["text/plain".to_owned()]));
+        slot.reconcile(None);
+
+        assert_eq!(slot.current.as_ref().map(|entry| entry.token.0), Some(1));
+    }
+
+    #[test]
+    fn source_cancelled_clears_only_the_matching_entry() {
+        let seat = seat_id();
+        let mut slot = SelectionSlot::default();
+        slot.current = Some(entry(1, &seat));
+        slot.pending = Some(entry(2, &seat));
+
+        assert!(slot.cancel(|source| *source == SelectionToken(2)));
+        assert_eq!(slot.current.as_ref().map(|entry| entry.token.0), Some(1));
+        assert!(slot.pending.is_none());
+
+        assert!(slot.cancel(|source| *source == SelectionToken(1)));
+        assert!(slot.is_empty());
+        assert!(!slot.cancel(|source| *source == SelectionToken(1)));
     }
 }

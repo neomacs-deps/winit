@@ -21,10 +21,11 @@
 use std::ffi::c_void;
 use std::hash::BuildHasher;
 use std::io;
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::ptr::NonNull;
 
 use dpi::{LogicalSize, PhysicalSize};
+use sctk::primary_selection::offer::PrimarySelectionOffer;
 use sctk::reexports::client::Proxy;
 use sctk::reexports::client::backend::{ObjectId, WaylandError};
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
@@ -32,7 +33,7 @@ use sctk::shm::slot::{Buffer, CreateBufferError, SlotPool};
 use wayland_client::Connection;
 use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
 use wayland_client::protocol::wl_shm::Format;
-use winit_core::data_transfer::DataTransferId;
+use winit_core::data_transfer::{DataTransferId, DataTransferSend};
 use winit_core::event_loop::ActiveEventLoop as CoreActiveEventLoop;
 use winit_core::window::{
     ActivationToken, PlatformWindowAttributes, Window as CoreWindow, WindowId,
@@ -69,8 +70,11 @@ pub struct SeatKey(u32);
 
 impl SeatKey {
     /// Construct a seat key from its `wl_registry` global name.
+    ///
+    /// Only the fork's registry binding and its tests may construct one; a
+    /// caller cannot name a seat it did not observe.
     #[inline]
-    pub const fn from_global_name(global_name: u32) -> Self {
+    pub(crate) const fn from_global_name(global_name: u32) -> Self {
         Self(global_name)
     }
 
@@ -81,29 +85,102 @@ impl SeatKey {
     }
 }
 
-/// Failure of [`ClipboardOffer::start_receive`].
+/// A Wayland selection. Clipboard and primary selection share one typed API,
+/// one ownership model, one offer snapshot and one transfer writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Selection {
+    /// The CLIPBOARD selection (`wl_data_device`).
+    Clipboard,
+    /// The PRIMARY selection (`zwp_primary_selection_device_v1`).
+    Primary,
+}
+
+/// Identity of a selection source this process created.
+///
+/// Tokens come from the fork and cannot be forged by a caller. A token names
+/// one source; ownership may move to a newer token when a store is accepted or
+/// a foreign client takes the selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SelectionToken(u64);
+
+/// Who owns a selection.
+///
+/// Ownership is a property of this process's outgoing source, never of an
+/// incoming offer. A source stops being the owner when the compositor sends
+/// `cancelled` (another client set the selection, or the compositor replaced
+/// it), matching GNU `pgtkselect.c:236-243`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionOwnership {
+    /// This process's source is the selection.
+    ///
+    /// A store whose source the compositor has not echoed yet is reported as
+    /// owned until the echo shows whether the compositor accepted it. That is
+    /// the optimistic local value GNU serves immediately after
+    /// `gui-set-selection`; a rejection moves ownership back to the previous
+    /// token.
+    Owned(SelectionToken),
+    /// Another client owns the selection.
+    Foreign,
+    /// No client owns the selection.
+    None,
+    /// No focused seat observes the selection, so ownership is unknown.
+    Unobservable,
+}
+
+/// Failure of a selection mutation.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SelectionError {
+    /// The compositor does not advertise the required protocol object.
+    NotSupported,
+    /// No focused seat has an input serial, so a store cannot be accepted.
+    NoFocus,
+    /// The request could not be marshaled or flushed.
+    Io(io::Error),
+}
+
+impl std::fmt::Display for SelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSupported => write!(f, "the compositor does not support this selection"),
+            Self::NoFocus => write!(f, "no focused seat has an input serial"),
+            Self::Io(error) => write!(f, "selection request failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for SelectionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// Failure of [`SelectionOffer::start_receive`].
 ///
 /// [`Retired`](Self::Retired) means the offer died before the request was
 /// marshaled. That is not an empty selection.
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum ClipboardReceiveError {
-    /// The offer was destroyed before `wl_data_offer.receive` was queued.
+pub enum SelectionReceiveError {
+    /// The offer was destroyed before the receive request was queued.
     Retired,
     /// Flushing Winit's Wayland connection failed.
     Io(io::Error),
 }
 
-impl std::fmt::Display for ClipboardReceiveError {
+impl std::fmt::Display for SelectionReceiveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Retired => write!(f, "clipboard offer was retired before receive"),
-            Self::Io(error) => write!(f, "clipboard receive failed: {error}"),
+            Self::Retired => write!(f, "selection offer was retired before receive"),
+            Self::Io(error) => write!(f, "selection receive failed: {error}"),
         }
     }
 }
 
-impl std::error::Error for ClipboardReceiveError {
+impl std::error::Error for SelectionReceiveError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
@@ -112,29 +189,36 @@ impl std::error::Error for ClipboardReceiveError {
     }
 }
 
-/// Clipboard selection currently offered to Winit's data device on one seat.
+/// The focused seat's current offer for one selection.
 ///
-/// The `wl_data_offer` stays inside Winit. Callers initiate transfers through
-/// [`Self::start_receive`], which marshals `wl_data_offer.receive` under the
-/// proxy lock and flushes Winit's connection without blocking on the selection
-/// owner, so a retired offer cannot look like an empty transfer.
+/// The protocol object stays inside Winit. Callers initiate a transfer with
+/// [`Self::start_receive`], which queues the receive request under the proxy
+/// lock and flushes Winit's connection without blocking on the selection
+/// owner. The caller owns the pipe and drives reading it.
 #[derive(Debug)]
-pub struct ClipboardOffer {
+pub struct SelectionOffer {
+    selection: Selection,
     connection: Connection,
-    offer: WlDataOffer,
+    offering: Offering,
     mime_types: Vec<String>,
     seat: SeatKey,
 }
 
-impl ClipboardOffer {
-    /// Registry global key of the seat whose data device owns this offer.
-    pub fn seat(&self) -> SeatKey {
-        self.seat
+#[derive(Debug)]
+enum Offering {
+    Clipboard(WlDataOffer),
+    Primary(PrimarySelectionOffer),
+}
+
+impl SelectionOffer {
+    /// Which selection this offer carries.
+    pub fn selection(&self) -> Selection {
+        self.selection
     }
 
-    /// Wayland id of the offer. A later snapshot with a different id replaced it.
-    pub fn offer_id(&self) -> ObjectId {
-        self.offer.id()
+    /// Registry global key of the seat whose device owns this offer.
+    pub fn seat(&self) -> SeatKey {
+        self.seat
     }
 
     /// MIME types the compositor advertised for this offer, in offer order.
@@ -144,64 +228,101 @@ impl ClipboardOffer {
 
     /// Fast path for a proxy Winit has already destroyed.
     ///
-    /// A `true` result can go stale before [`Self::start_receive`] marshals
-    /// the request. Retirement is [`ClipboardReceiveError::Retired`], not an
-    /// empty selection.
+    /// A `true` result can go stale before [`Self::start_receive`] marshals the
+    /// request. For CLIPBOARD, retirement is
+    /// [`SelectionReceiveError::Retired`]; sctk's primary offer exposes no
+    /// liveness query, so PRIMARY retirement surfaces as an empty transfer.
     pub fn is_alive(&self) -> bool {
-        self.offer.is_alive()
+        match &self.offering {
+            Offering::Clipboard(offer) => offer.is_alive(),
+            Offering::Primary(_) => true,
+        }
     }
 
-    /// Snapshot an offer the caller already holds.
-    ///
-    /// [`ActiveEventLoop::clipboard_offer`] is the production constructor.
-    /// Tests use this to pass a [`SeatKey`] or retire the same proxy the
-    /// snapshot stores.
-    pub fn from_live_offer(
+    /// Snapshot an offer for tests in this crate.
+    #[cfg(test)]
+    pub(crate) fn from_live_offer(
+        selection: Selection,
         connection: Connection,
-        offer: WlDataOffer,
+        offering: Offering,
         mime_types: Vec<String>,
         seat: SeatKey,
     ) -> Self {
-        Self { connection, offer, mime_types, seat }
+        Self { selection, connection, offering, mime_types, seat }
     }
 
-    /// Queue `wl_data_offer.receive` for `mime` into `fd` and flush Winit's
-    /// Wayland connection without blocking on the selection owner.
+    /// Queue a receive for `mime` into `fd` and flush Winit's connection
+    /// without blocking on the selection owner.
     ///
-    /// Safe to call off the event-loop thread. The caller owns the pipe and
-    /// drives reading it (with its own poll loop, size cap, and timeouts).
-    pub fn start_receive(
-        &self,
-        mime: &str,
-        fd: BorrowedFd<'_>,
-    ) -> Result<(), ClipboardReceiveError> {
-        self.offer
-            .send_request(wl_data_offer::Request::Receive { mime_type: mime.to_owned(), fd })
-            .map_err(|_| ClipboardReceiveError::Retired)?;
+    /// Safe to call off the event-loop thread.
+    pub fn start_receive(&self, mime: &str, fd: OwnedFd) -> Result<(), SelectionReceiveError> {
+        match &self.offering {
+            Offering::Clipboard(offer) => {
+                offer
+                    .send_request(wl_data_offer::Request::Receive {
+                        mime_type: mime.to_owned(),
+                        fd: fd.as_fd(),
+                    })
+                    .map_err(|_| SelectionReceiveError::Retired)?;
+            },
+            Offering::Primary(offer) => {
+                offer.receive_to_fd(mime.to_owned(), fd);
+            },
+        }
         match self.connection.flush() {
             Ok(()) => Ok(()),
             Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => Ok(()),
-            Err(WaylandError::Io(err)) => Err(ClipboardReceiveError::Io(err)),
-            Err(error) => Err(ClipboardReceiveError::Io(io::Error::other(error.to_string()))),
+            Err(WaylandError::Io(err)) => Err(SelectionReceiveError::Io(err)),
+            Err(error) => Err(SelectionReceiveError::Io(io::Error::other(error.to_string()))),
         }
     }
 }
 
 /// Additional methods on [`ActiveEventLoop`] that are specific to Wayland.
+///
+/// One typed selection API covers CLIPBOARD and PRIMARY. Winit owns the only
+/// per-seat device for each selection.
 pub trait ActiveEventLoopExtWayland {
     /// True if the [`ActiveEventLoop`] uses Wayland.
     fn is_wayland(&self) -> bool;
 
-    /// Snapshot the focused seat's clipboard offer.
+    /// Whether the compositor advertises the protocol for `selection`.
     ///
-    /// The offer belongs to Winit's data device for that seat, including a
-    /// keyboard-only seat. Dispatching a new selection or losing keyboard
-    /// focus retires it. [`ClipboardOffer::start_receive`] reports that as
-    /// [`ClipboardReceiveError::Retired`] instead of an empty selection.
+    /// A caller that needs a fallback for a selection the compositor does not
+    /// implement (for example process-local PRIMARY on Weston) can choose it
+    /// without treating a focused-seat absence as "unsupported".
+    fn selection_supported(&self, selection: Selection) -> bool;
+
+    /// Current ownership of `selection`.
     ///
-    /// A selection the compositor has sent but this queue has not dispatched
-    /// yet is not in the snapshot. The next call after dispatch observes it.
-    fn clipboard_offer(&self) -> Option<ClipboardOffer>;
+    /// Derived from this process's outgoing source liveness, never from an
+    /// incoming offer. `Foreign` means another client owns it; `None` means
+    /// nobody does.
+    fn selection_ownership(&self, selection: Selection) -> SelectionOwnership;
+
+    /// The focused seat's current offer for `selection`, if one exists.
+    ///
+    /// This dispatches events already received by Winit's queue without
+    /// blocking; it performs no compositor round trip. A selection that arrived
+    /// after this drain is observed by the next query.
+    fn selection_offer(&self, selection: Selection) -> Option<SelectionOffer>;
+
+    /// Store `send_data` as `selection`.
+    ///
+    /// Returns the token naming the candidate source. The previous source is
+    /// kept until the compositor's echoed selection proves the candidate was
+    /// accepted; if it was rejected, ownership stays on the previous token.
+    fn set_selection(
+        &self,
+        selection: Selection,
+        send_data: Box<dyn DataTransferSend>,
+    ) -> Result<SelectionToken, SelectionError>;
+
+    /// Disown `selection`, but only when this process owns it.
+    ///
+    /// Returns whether a selection was released. Disowning a selection another
+    /// client owns is a no-op, as in GNU `pgtkselect.c:1702-1704`.
+    fn clear_selection(&self, selection: Selection) -> Result<bool, SelectionError>;
 }
 
 impl ActiveEventLoopExtWayland for dyn CoreActiveEventLoop + '_ {
@@ -210,8 +331,35 @@ impl ActiveEventLoopExtWayland for dyn CoreActiveEventLoop + '_ {
         self.cast_ref::<ActiveEventLoop>().is_some()
     }
 
-    fn clipboard_offer(&self) -> Option<ClipboardOffer> {
-        self.cast_ref::<ActiveEventLoop>()?.clipboard_offer()
+    fn selection_supported(&self, selection: Selection) -> bool {
+        self.cast_ref::<ActiveEventLoop>()
+            .is_some_and(|event_loop| event_loop.selection_supported(selection))
+    }
+
+    fn selection_ownership(&self, selection: Selection) -> SelectionOwnership {
+        self.cast_ref::<ActiveEventLoop>()
+            .map(|event_loop| event_loop.selection_ownership(selection))
+            .unwrap_or(SelectionOwnership::Unobservable)
+    }
+
+    fn selection_offer(&self, selection: Selection) -> Option<SelectionOffer> {
+        self.cast_ref::<ActiveEventLoop>()?.selection_offer(selection)
+    }
+
+    fn set_selection(
+        &self,
+        selection: Selection,
+        send_data: Box<dyn DataTransferSend>,
+    ) -> Result<SelectionToken, SelectionError> {
+        self.cast_ref::<ActiveEventLoop>()
+            .ok_or(SelectionError::NotSupported)?
+            .set_selection(selection, send_data)
+    }
+
+    fn clear_selection(&self, selection: Selection) -> Result<bool, SelectionError> {
+        self.cast_ref::<ActiveEventLoop>()
+            .ok_or(SelectionError::NotSupported)?
+            .clear_selection(selection)
     }
 }
 
@@ -362,7 +510,6 @@ fn image_to_buffer(
 mod clipboard_receive_tests {
     use std::fs::File;
     use std::io::{ErrorKind, Read};
-    use std::os::fd::AsFd;
 
     use rustix::pipe::{PipeFlags, pipe_with};
     use wayland_client::protocol::wl_data_offer::WlDataOffer;
@@ -370,7 +517,7 @@ mod clipboard_receive_tests {
     use wayland_client::protocol::wl_seat::WlSeat;
     use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 
-    use super::{ClipboardOffer, ClipboardReceiveError, SeatKey};
+    use super::{Offering, SeatKey, Selection, SelectionOffer, SelectionReceiveError};
 
     struct ProxyState;
 
@@ -397,17 +544,17 @@ mod clipboard_receive_tests {
         let handle = queue.handle();
         let registry = connection.display().get_registry(&handle, ());
         let offer = registry.bind::<WlDataOffer, _, _>(2, 1, &handle, ());
-        let snapshot = ClipboardOffer::from_live_offer(
+        let snapshot = SelectionOffer::from_live_offer(
+            Selection::Clipboard,
             connection,
-            offer,
+            Offering::Clipboard(offer),
             vec!["text/plain;charset=utf-8".to_owned()],
             SeatKey::from_global_name(1),
         );
 
         let (read_fd, write_fd) =
             pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).expect("pipe");
-        snapshot.start_receive("text/plain;charset=utf-8", write_fd.as_fd()).expect("queued");
-        drop(write_fd);
+        snapshot.start_receive("text/plain;charset=utf-8", write_fd).expect("queued");
 
         // Because the request and fd were flushed into the Unix socket buffer,
         // the peer still holds a write-end reference and reading returns
@@ -416,7 +563,7 @@ mod clipboard_receive_tests {
         assert_eq!(reader.read(&mut [0]).expect_err("pending peer").kind(), ErrorKind::WouldBlock);
     }
 
-    /// A destroyed offer reports [`ClipboardReceiveError::Retired`] without
+    /// A destroyed offer reports [`SelectionReceiveError::Retired`] without
     /// transferring the pipe write end to the peer socket.
     #[test]
     fn retired_offer_is_not_queued() {
@@ -426,9 +573,10 @@ mod clipboard_receive_tests {
         let handle = queue.handle();
         let registry = connection.display().get_registry(&handle, ());
         let offer = registry.bind::<WlDataOffer, _, _>(2, 1, &handle, ());
-        let snapshot = ClipboardOffer::from_live_offer(
+        let snapshot = SelectionOffer::from_live_offer(
+            Selection::Clipboard,
             connection,
-            offer.clone(),
+            Offering::Clipboard(offer.clone()),
             vec!["text/plain".to_owned()],
             SeatKey::from_global_name(1),
         );
@@ -436,9 +584,8 @@ mod clipboard_receive_tests {
 
         let (read_fd, write_fd) =
             pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).expect("pipe");
-        let error = snapshot.start_receive("text/plain", write_fd.as_fd()).expect_err("retired");
-        assert!(matches!(error, ClipboardReceiveError::Retired), "{error}");
-        drop(write_fd);
+        let error = snapshot.start_receive("text/plain", write_fd).expect_err("retired");
+        assert!(matches!(error, SelectionReceiveError::Retired), "{error}");
 
         // Nothing was transferred, so dropping the local writer reaches EOF immediately.
         let mut reader = File::from(read_fd);
@@ -453,9 +600,10 @@ mod clipboard_receive_tests {
         let handle = queue.handle();
         let registry = connection.display().get_registry(&handle, ());
         let offer = registry.bind::<WlDataOffer, _, _>(2, 1, &handle, ());
-        let snapshot = ClipboardOffer::from_live_offer(
+        let snapshot = SelectionOffer::from_live_offer(
+            Selection::Clipboard,
             connection,
-            offer,
+            Offering::Clipboard(offer),
             vec!["text/plain".to_owned()],
             SeatKey::from_global_name(1),
         );
@@ -463,8 +611,8 @@ mod clipboard_receive_tests {
 
         let (_read_fd, write_fd) =
             pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).expect("pipe");
-        let error = snapshot.start_receive("text/plain", write_fd.as_fd()).expect_err("io");
-        assert!(matches!(error, ClipboardReceiveError::Io(_)), "{error}");
+        let error = snapshot.start_receive("text/plain", write_fd).expect_err("io");
+        assert!(matches!(error, SelectionReceiveError::Io(_)), "{error}");
     }
 
     #[test]

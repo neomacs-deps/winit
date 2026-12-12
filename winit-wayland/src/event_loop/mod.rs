@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use calloop::ping::Ping;
 use dpi::LogicalSize;
-use rustix::event::{PollFd, PollFlags};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::pipe::{self, PipeFlags};
 use sctk::data_device_manager::data_device::DataDeviceData;
+use sctk::primary_selection::device::PrimarySelectionDeviceData;
 use sctk::reexports::calloop_wayland_source::WaylandSource;
 use sctk::reexports::client::{Connection, QueueHandle, globals};
 use tracing::warn;
@@ -51,7 +52,9 @@ pub use winit_core::event_loop::EventLoopProxy as CoreEventLoopProxy;
 use super::output::MonitorHandle;
 use super::state::{WindowCompositorUpdate, WinitState};
 use super::window::state::FrameCallbackState;
-use super::{ClipboardOffer, WindowId};
+use super::{
+    Selection, SelectionError, SelectionOffer, SelectionOwnership, SelectionToken, WindowId,
+};
 
 type WaylandDispatcher = calloop::Dispatcher<'static, WaylandSource<WinitState>, WinitState>;
 
@@ -869,60 +872,108 @@ impl PrimarySelectionExt for ActiveEventLoop {
 }
 
 impl ActiveEventLoop {
-    pub(crate) fn clipboard_offer(&self) -> Option<ClipboardOffer> {
-        // Dispatch every event the compositor has already sent before taking
-        // the snapshot. A `wl_data_device.selection` that reached the socket
-        // but has not been dispatched is invisible to `WinitState`, and a
-        // caller that reads the stale (possibly retired) offer would lose the
-        // new selection. `EventQueue::roundtrip` dispatches this queue before
-        // it returns, so the snapshot describes the selection the compositor
-        // services now.
-        //
-        // This is a display sync on Winit's own queue. It does not re-enter
-        // the application handler: dispatch only runs the `WinitState`
-        // protocol handlers. The dispatcher is not borrowed here because
-        // application callbacks run after calloop dispatch has returned.
-        //
-        // A dispatch performed here runs outside the WaylandSource callback,
-        // so it does not mark `dispatched_events`. If it queued events, wake
-        // the loop once; otherwise the next `loop_dispatch` would block and
-        // delay them until an unrelated event arrives.
-        let queued = {
+    /// Dispatch events Winit has already received, without a compositor round
+    /// trip. This never blocks: it drains the queue's pending buffer and reads
+    /// only bytes already waiting on the socket.
+    ///
+    /// A dispatch outside the WaylandSource callback does not mark
+    /// `dispatched_events`; ping the awakener when anything was dispatched so
+    /// queued window events and flag-only state are delivered on the next
+    /// iteration.
+    fn dispatch_received_events(&self) {
+        let dispatched = {
             let mut source = self.wayland_dispatcher.as_source_mut();
-            let event_queue = source.queue();
+            let queue = source.queue();
             let mut state = self.state.borrow_mut();
-            let was_empty =
-                state.events_sink.is_empty() && state.window_compositor_updates.is_empty();
-            let _ = event_queue.roundtrip(&mut state);
-            was_empty
-                && (!state.events_sink.is_empty() || !state.window_compositor_updates.is_empty())
+            let mut dispatched = queue.dispatch_pending(&mut state).unwrap_or(0);
+            if let Some(guard) = queue.prepare_read() {
+                let ready = {
+                    let fd = guard.connection_fd();
+                    let mut pollfds = [PollFd::new(&fd, PollFlags::IN)];
+                    let timeout = Timespec { tv_sec: 0, tv_nsec: 0 };
+                    poll(&mut pollfds, Some(&timeout)).is_ok_and(|count| {
+                        count > 0
+                            && pollfds[0]
+                                .revents()
+                                .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP)
+                    })
+                };
+                if ready {
+                    let _ = guard.read();
+                    dispatched += queue.dispatch_pending(&mut state).unwrap_or(0);
+                }
+            }
+            dispatched
         };
-        if queued {
+        if dispatched > 0 {
             let _ = self.event_loop_awakener.ping();
         }
+    }
+
+    pub(crate) fn selection_supported(&self, selection: Selection) -> bool {
         let state = self.state.borrow();
-        let windows = state.windows.borrow();
-        let (_, seat) = state
-            .seats
-            .values()
-            .filter_map(|seat| {
-                let (window_id, order) = seat.keyboard_focus()?;
-                // The surface can be torn down before its keyboard Leave arrives.
-                windows.contains_key(&window_id).then_some((order, seat))
-            })
-            .max_by_key(|(order, _)| *order)?;
-        let seat_key = seat.seat_key()?;
-        let device = seat.data_device()?;
-        let selection = device.inner().data::<DataDeviceData>()?.selection_offer()?;
-        if !selection.inner().is_alive() {
-            return None;
+        match selection {
+            Selection::Clipboard => state.data_device_manager_state.is_some(),
+            Selection::Primary => state.primary_selection_manager_state.is_some(),
         }
-        Some(ClipboardOffer {
-            connection: self.handle.connection.clone(),
-            offer: selection.inner().clone(),
-            mime_types: selection.with_mime_types(|types| types.to_vec()),
-            seat: seat_key,
-        })
+    }
+
+    pub(crate) fn selection_ownership(&self, selection: Selection) -> SelectionOwnership {
+        // A foreign takeover arrives as the source's `cancelled` event. Report
+        // ownership only after dispatching what Winit already received, so a
+        // stale `Owned` can never outlive the selection.
+        self.dispatch_received_events();
+        self.state.borrow().selection_ownership(selection)
+    }
+
+    pub(crate) fn selection_offer(&self, selection: Selection) -> Option<SelectionOffer> {
+        self.dispatch_received_events();
+        let state = self.state.borrow();
+        let (_, seat) = state.focused_seat_entry()?;
+        let seat_key = seat.seat_key()?;
+        let connection = self.handle.connection.clone();
+        match selection {
+            Selection::Clipboard => {
+                let device = seat.data_device()?;
+                let offer = device.inner().data::<DataDeviceData>()?.selection_offer()?;
+                if !offer.inner().is_alive() {
+                    return None;
+                }
+                let mime_types = offer.with_mime_types(|types| types.to_vec());
+                Some(crate::SelectionOffer {
+                    selection,
+                    connection,
+                    offering: crate::Offering::Clipboard(offer.inner().clone()),
+                    mime_types,
+                    seat: seat_key,
+                })
+            },
+            Selection::Primary => {
+                let device = seat.primary_selection_device()?;
+                let data = device.inner().data::<PrimarySelectionDeviceData>()?;
+                let offer = data.selection_offer()?;
+                let mime_types = offer.with_mime_types(|types| types.to_vec());
+                Some(crate::SelectionOffer {
+                    selection,
+                    connection,
+                    offering: crate::Offering::Primary(offer),
+                    mime_types,
+                    seat: seat_key,
+                })
+            },
+        }
+    }
+
+    pub(crate) fn set_selection(
+        &self,
+        selection: Selection,
+        send_data: Box<dyn DataTransferSend>,
+    ) -> Result<SelectionToken, SelectionError> {
+        self.state.borrow_mut().set_selection(selection, &self.queue_handle, send_data)
+    }
+
+    pub(crate) fn clear_selection(&self, selection: Selection) -> Result<bool, SelectionError> {
+        self.state.borrow_mut().clear_selection(selection)
     }
 
     fn clear_exit(&self) {

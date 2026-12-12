@@ -101,6 +101,7 @@
 
 use std::any::Any;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::{fmt, io};
 
 /// Unique identifier for a data transfer.
@@ -361,6 +362,12 @@ pub enum SendData {
     ///
     /// This can also be constructed with the [`From<Vec<u8>>`](std::vec::Vec) implementation.
     Bytes(Vec<u8>),
+    /// Binary blob shared with the source.
+    ///
+    /// A source that serves the same bytes to several requestors can hand out
+    /// one allocation instead of cloning the payload per send. Backends that
+    /// do not support shared payloads may ignore this variant.
+    SharedBytes(Arc<[u8]>),
 }
 
 // We monomorphize these `From` implementations instead of making them generic, in order to

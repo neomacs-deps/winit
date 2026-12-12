@@ -103,6 +103,10 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
             },
             WlKeyboardEvent::Leave { surface, .. } => {
                 *data.focus.lock().unwrap() = None;
+                // A serial from a seat that lost keyboard focus must not be
+                // used to claim a selection: the protocol ties
+                // `set_selection` to the focused seat's input.
+                seat_state.latest_input_serial.set(None);
                 let window_id = crate::make_wid(&surface);
 
                 // NOTE: we should drop the repeat regardless whether it was for the present

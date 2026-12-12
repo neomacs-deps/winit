@@ -36,7 +36,7 @@ calloop.workspace = true
 foldhash.workspace = true
 libc.workspace = true
 memmap2.workspace = true
-rustix = { workspace = true, features = ["std", "system", "thread", "process", "event", "pipe"] }
+rustix = { workspace = true, features = ["std", "fs", "system", "thread", "process", "event", "pipe"] }
 sctk = { package = "smithay-client-toolkit", version = "0.21.0", default-features = false, features = [
     "calloop",
 ] }
