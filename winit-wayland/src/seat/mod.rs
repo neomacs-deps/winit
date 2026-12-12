@@ -120,11 +120,6 @@ impl WinitSeatState {
         self.focus_epoch.get()
     }
 
-    /// Record a keyboard focus transition on this seat.
-    pub(crate) fn bump_focus_epoch(&self) {
-        self.focus_epoch.set(self.focus_epoch.get().wrapping_add(1));
-    }
-
     pub(crate) fn keyboard_focus(&self) -> Option<(WindowId, u64)> {
         self.keyboard_state.as_ref()?.keyboard.data::<KeyboardData>()?.focus()
     }

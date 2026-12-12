@@ -530,6 +530,7 @@ impl<S> std::fmt::Debug for SelectionSlot<S> {
 }
 
 impl<S> SelectionSlot<S> {
+    #[cfg(test)]
     fn token(&self) -> Option<SelectionToken> {
         self.pending
             .last()

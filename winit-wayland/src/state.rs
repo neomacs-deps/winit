@@ -189,13 +189,22 @@ impl WinitState {
         });
         let seat_state = SeatState::new(globals, queue_handle);
 
-        // `SeatState::new` binds every `wl_seat` global in registry order, so
-        // zipping the names with the bound seats assigns each seat its own
-        // global name. Assert the invariant instead of relying on it silently.
+        // `SeatState::new` binds every `wl_seat` global in registry order and
+        // exposes only the bound proxies, not their global names, so the zip
+        // below assigns each seat its own global name only if that order is
+        // preserved. Assert complete, distinct seat identities instead of
+        // trusting a count.
+        let seat_ids: std::collections::HashSet<_> =
+            seat_state.seats().map(|seat| seat.id()).collect();
+        assert_eq!(
+            seat_ids.len(),
+            seat_state.seats().count(),
+            "SeatState must bind each seat once"
+        );
         assert_eq!(
             seat_globals.len(),
-            seat_state.seats().count(),
-            "SeatState must bind exactly one seat per wl_seat global"
+            seat_ids.len(),
+            "SeatState must bind exactly one distinct seat per wl_seat global"
         );
 
         let mut seats = HashMap::default();
