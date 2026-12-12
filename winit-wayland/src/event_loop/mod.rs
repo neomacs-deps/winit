@@ -895,8 +895,7 @@ impl ActiveEventLoop {
                 state.events_sink.is_empty() && state.window_compositor_updates.is_empty();
             let _ = event_queue.roundtrip(&mut state);
             was_empty
-                && (!state.events_sink.is_empty()
-                    || !state.window_compositor_updates.is_empty())
+                && (!state.events_sink.is_empty() || !state.window_compositor_updates.is_empty())
         };
         if queued {
             let _ = self.event_loop_awakener.ping();

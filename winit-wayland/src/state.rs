@@ -28,7 +28,6 @@ use sctk::shm::{Shm, ShmHandler};
 use sctk::subcompositor::SubcompositorState;
 use winit_core::error::OsError;
 
-use crate::{SeatKey, WindowId};
 use crate::data_transfer::DataTransferState;
 use crate::event_loop::sink::EventSink;
 use crate::output::MonitorHandle;
@@ -44,6 +43,7 @@ use crate::types::xdg_activation::XdgActivationState;
 use crate::types::xdg_toplevel_icon_manager::XdgToplevelIconManagerState;
 use crate::window::WindowState;
 use crate::window::handles::WindowRequests;
+use crate::{SeatKey, WindowId};
 
 /// Winit's Wayland state.
 #[derive(Debug)]
