@@ -25,8 +25,8 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
         wl_keyboard: &WlKeyboard,
         event: <WlKeyboard as Proxy>::Event,
         data: &KeyboardData,
-        _: &Connection,
-        _: &QueueHandle<WinitState>,
+        connection: &Connection,
+        queue_handle: &QueueHandle<WinitState>,
     ) {
         let seat_state = match state.seats.get_mut(&data.seat.id()) {
             Some(seat_state) => seat_state,
@@ -67,7 +67,15 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 // domains separate so opening a submenu after focus enters the
                 // parent popup does not pass the enter serial to `grab`.
                 seat_state.serials.record_selection(serial);
-                focus_epoch.set(focus_epoch.get().wrapping_add(1));
+                let new_epoch = focus_epoch.get().wrapping_add(1);
+                focus_epoch.set(new_epoch);
+                let seat_id = data.seat.id();
+                if state.data_transfer_state.has_undecided_on_seat(&seat_id) {
+                    let _ = connection.display().sync(
+                        queue_handle,
+                        crate::data_transfer::FocusEnterSyncData::new(seat_id, new_epoch),
+                    );
+                }
                 let window_id = crate::make_wid(&surface);
 
                 // Mark the window as focused.

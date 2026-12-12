@@ -501,17 +501,18 @@ struct Candidate<S> {
 /// per selection (`pgtkselect.c:176-200`, `:1644-1655`) and so does this, so
 /// nothing is keyed per source and nothing can be evicted. The sources live in
 /// `current`/`pending`; whichever one the compositor holds serves `value`.
-/// `current` is the source the compositor's echoed offer confirmed. `pending`
-/// holds stores whose sync has not decided them yet, oldest first.
+/// `current` holds at most one confirmed source per seat (newest last), so
+/// promoting a candidate on one seat never destroys another seat's live source.
+/// `pending` holds stores whose sync has not decided them yet, oldest first.
 struct SelectionSlot<S> {
     value: Option<Box<dyn DataTransferSend>>,
-    current: Option<SourceEntry<S>>,
+    current: Vec<SourceEntry<S>>,
     pending: Vec<Candidate<S>>,
 }
 
 impl<S> Default for SelectionSlot<S> {
     fn default() -> Self {
-        Self { value: None, current: None, pending: Vec::new() }
+        Self { value: None, current: Vec::new(), pending: Vec::new() }
     }
 }
 
@@ -520,7 +521,7 @@ impl<S> std::fmt::Debug for SelectionSlot<S> {
         formatter
             .debug_struct("SelectionSlot")
             .field("has_value", &self.value.is_some())
-            .field("current", &self.current.as_ref().map(|entry| entry.token))
+            .field("current", &self.current.iter().map(|entry| entry.token).collect::<Vec<_>>())
             .field(
                 "pending",
                 &self.pending.iter().map(|candidate| candidate.entry.token).collect::<Vec<_>>(),
@@ -535,7 +536,7 @@ impl<S> SelectionSlot<S> {
         self.pending
             .last()
             .map(|candidate| candidate.entry.token)
-            .or_else(|| self.current.as_ref().map(|entry| entry.token))
+            .or_else(|| self.current.last().map(|entry| entry.token))
     }
 
     /// The token that owns `selection` for `seat`, if this process does.
@@ -549,25 +550,29 @@ impl<S> SelectionSlot<S> {
             .find(|candidate| &candidate.entry.seat == seat)
             .map(|candidate| candidate.entry.token)
             .or_else(|| {
-                self.current.as_ref().filter(|entry| &entry.seat == seat).map(|entry| entry.token)
+                self.current.iter().rev().find(|entry| &entry.seat == seat).map(|entry| entry.token)
             })
     }
 
     fn is_empty(&self) -> bool {
-        self.current.is_none() && self.pending.is_empty()
+        self.current.is_empty() && self.pending.is_empty()
     }
 
     /// The seat of the newest source, for a disown issued without focus.
     fn newest_seat(&self) -> Option<ObjectId> {
         self.current
-            .as_ref()
+            .last()
             .map(|entry| entry.seat.clone())
             .or_else(|| self.pending.last().map(|candidate| candidate.entry.seat.clone()))
     }
 
     fn has_source_on(&self, seat: &ObjectId) -> bool {
-        self.current.as_ref().is_some_and(|entry| &entry.seat == seat)
+        self.current.iter().any(|entry| &entry.seat == seat)
             || self.pending.iter().any(|candidate| &candidate.entry.seat == seat)
+    }
+
+    fn has_undecided_on(&self, seat: &ObjectId) -> bool {
+        self.pending.iter().any(|candidate| candidate.undecided && &candidate.entry.seat == seat)
     }
 
     /// The local value if `matches` names one of this slot's live sources.
@@ -576,7 +581,7 @@ impl<S> SelectionSlot<S> {
     /// serves the slot's current value.
     fn data_mut(&mut self, matches: impl Fn(&S) -> bool) -> Option<&mut dyn DataTransferSend> {
         let ours = self.pending.iter().any(|candidate| matches(&candidate.entry.source))
-            || self.current.as_ref().is_some_and(|entry| matches(&entry.source));
+            || self.current.iter().any(|entry| matches(&entry.source));
         if !ours {
             return None;
         }
@@ -586,23 +591,19 @@ impl<S> SelectionSlot<S> {
     fn cancel(&mut self, matches: impl Fn(&S) -> bool) -> bool {
         let pending = self.pending.len();
         self.pending.retain(|candidate| !matches(&candidate.entry.source));
-        let current = self.current.as_ref().is_some_and(|entry| matches(&entry.source));
-        if current {
-            self.current = None;
-        }
+        let current = self.current.len();
+        self.current.retain(|entry| !matches(&entry.source));
         if self.is_empty() {
             self.value = None;
         }
-        pending != self.pending.len() || current
+        pending != self.pending.len() || current != self.current.len()
     }
 
     /// Drop every source owned on `seat`, after that seat disappeared or a
     /// disown targeted it.
     fn clear_seat(&mut self, seat: &ObjectId) {
         self.pending.retain(|candidate| &candidate.entry.seat != seat);
-        if self.current.as_ref().is_some_and(|entry| &entry.seat == seat) {
-            self.current = None;
-        }
+        self.current.retain(|entry| &entry.seat != seat);
         if self.is_empty() {
             self.value = None;
         }
@@ -617,21 +618,27 @@ impl<S> SelectionSlot<S> {
 
     /// Decide one candidate when its `wl_display.sync` completes.
     ///
-    /// The compositor echoes an accepted new selection to the keyboard-focused
-    /// client before the sync's done, so a candidate that is still pending at
-    /// done while its seat's focus epoch is unchanged was silently ignored:
-    /// it is rejected whatever `current` is. A focus change makes the silence
-    /// ambiguous, so the candidate stays undecided until an echo, a
-    /// `cancelled`, or a later store settles it.
-    fn settle(&mut self, token: SelectionToken, focus_epoch: u64) {
-        let Some(index) =
-            self.pending.iter().position(|candidate| candidate.entry.token == token)
+    /// A compositor that echoes accepted selections (`SeatEchoBehavior::Echoes`)
+    /// echoes our marker to the keyboard-focused client before the sync's done,
+    /// so a candidate still pending at done while its seat's focus epoch is
+    /// unchanged was silently ignored: adopt onto a live own source or destroy
+    /// it. When focus changed before the sync, or when this seat has never been
+    /// observed echoing a marker (`SeatEchoBehavior::Unknown`), silence is
+    /// ambiguous so the candidate stays undecided (optimistic GNU model) until
+    /// an echo, a `cancelled`, a focus-return sync, or a later store decides it.
+    fn settle(
+        &mut self,
+        token: SelectionToken,
+        focus_epoch: u64,
+        echo_behavior: crate::seat::SeatEchoBehavior,
+    ) {
+        let Some(index) = self.pending.iter().position(|candidate| candidate.entry.token == token)
         else {
             return;
         };
         let candidate = self.pending.remove(index);
         let seat = candidate.entry.seat.clone();
-        let current_live = self.current.as_ref().is_some_and(|entry| entry.seat == seat);
+        let current_live = self.current.iter().any(|entry| entry.seat == seat);
         if current_live {
             // The compositor kept an earlier source of ours, so this store was
             // not accepted: hand its token to the live channel, which already
@@ -640,21 +647,65 @@ impl<S> SelectionSlot<S> {
             self.adopt(candidate);
             return;
         }
-        if candidate.focus_epoch == focus_epoch {
-            // No live source and the seat never lost focus: an accepted store
-            // would have echoed its marker before this sync, so the store was
-            // silently ignored. Destroy it (R4-1).
+        if candidate.focus_epoch == focus_epoch
+            && echo_behavior == crate::seat::SeatEchoBehavior::Echoes
+        {
+            // No live source, the seat never lost focus, and this seat's
+            // compositor is known to echo markers on acceptance: silence
+            // proves the store was silently ignored. Destroy it (R4-1) and
+            // clear the slot's local value if no other source remains.
             drop(candidate);
+            if self.is_empty() {
+                self.value = None;
+            }
             return;
         }
-        // The focus changed before the sync, so silence decides nothing. Keep
-        // at most one undecided candidate per seat; a later accepted store
-        // cancels it.
-        self.pending
-            .retain(|candidate| !(candidate.undecided && candidate.entry.seat == seat));
+        // Focus changed before the sync, or this seat has not yet been seen
+        // echoing our markers (R6-2). Keep at most one undecided candidate per
+        // seat; a later accepted store, cancel, or focus-return sync settles it.
+        self.pending.retain(|candidate| !(candidate.undecided && candidate.entry.seat == seat));
         let mut candidate = candidate;
         candidate.undecided = true;
         self.pending.push(candidate);
+    }
+
+    /// Settle undecided candidates on `seat` after focus returns and a
+    /// `wl_display.sync` completes with no echo for them (R6-1).
+    ///
+    /// Only applies once the seat is known to echo markers
+    /// (`SeatEchoBehavior::Echoes`). Any undecided candidate on `seat` that
+    /// survived the focus-return offer without its marker matching was not the
+    /// compositor's selection: adopt onto a live own source on `seat`, or
+    /// destroy it (clearing `value` if no sources remain).
+    fn settle_undecided_on_seat(
+        &mut self,
+        seat: &ObjectId,
+        echo_behavior: crate::seat::SeatEchoBehavior,
+    ) {
+        if echo_behavior != crate::seat::SeatEchoBehavior::Echoes {
+            return;
+        }
+        let mut remaining = Vec::with_capacity(self.pending.len());
+        let mut to_settle = Vec::new();
+        for candidate in self.pending.drain(..) {
+            if candidate.undecided && &candidate.entry.seat == seat {
+                to_settle.push(candidate);
+            } else {
+                remaining.push(candidate);
+            }
+        }
+        self.pending = remaining;
+        let current_live = self.current.iter().any(|entry| &entry.seat == seat);
+        for candidate in to_settle {
+            if current_live {
+                self.adopt(candidate);
+            } else {
+                drop(candidate);
+            }
+        }
+        if self.is_empty() {
+            self.value = None;
+        }
     }
 
     /// A store the compositor rejected while one of our sources is live on the
@@ -664,31 +715,35 @@ impl<S> SelectionSlot<S> {
     /// already replaced when the candidate was stored; only the candidate's
     /// proxy is destroyed here.
     fn adopt(&mut self, candidate: Candidate<S>) {
-        if let Some(current) = self.current.as_mut()
+        if let Some(current) =
+            self.current.iter_mut().find(|entry| entry.seat == candidate.entry.seat)
             && current.mime_types == candidate.entry.mime_types
         {
             current.token = candidate.entry.token;
         }
     }
 
-    /// Promote the candidate whose marker the compositor echoed for `seat`.
+    /// Promote the candidate whose marker the compositor echoed for `seat`,
+    /// returning `true` when one of our markers matched (so the caller can
+    /// latch [`crate::seat::SeatEchoBehavior::Echoes`] on `seat`).
     ///
     /// An echo that does not name any candidate proves nothing: the
     /// compositor may not have processed the store yet, and a selection offer
     /// is not a liveness signal. Promotion also retires every older candidate
-    /// on the same seat: the compositor can service only one of them.
-    fn reconcile(&mut self, seat: &ObjectId, mimes: Option<&[String]>) {
-        let Some(mimes) = mimes else { return };
+    /// on the same seat, while leaving other seats' live sources untouched
+    /// (R4-5).
+    fn reconcile(&mut self, seat: &ObjectId, mimes: Option<&[String]>) -> bool {
+        let Some(mimes) = mimes else { return false };
         let Some(index) = self.pending.iter().rposition(|candidate| {
             &candidate.entry.seat == seat
                 && mimes.iter().any(|mime| mime == &candidate.entry.marker)
         }) else {
-            return;
+            return false;
         };
         let candidate = self.pending.remove(index);
         // Entries before `index` were stored before the accepted one on the
-        // same seat: the compositor services one selection, so those sources
-        // are superseded and dropped here.
+        // same seat: the compositor services one selection per seat, so those
+        // sources are superseded and dropped here.
         self.pending = self
             .pending
             .drain(..)
@@ -697,7 +752,9 @@ impl<S> SelectionSlot<S> {
                 (&entry.entry.seat != seat || position >= index).then_some(entry)
             })
             .collect();
-        self.current = Some(candidate.entry);
+        self.current.retain(|entry| &entry.seat != seat);
+        self.current.push(candidate.entry);
+        true
     }
 }
 
@@ -748,6 +805,35 @@ impl Dispatch<WlCallback, SelectionSyncData> for WinitState {
     ) {
         if let wl_callback::Event::Done { .. } = event {
             state.settle_selection(data.selection, data.token);
+        }
+    }
+}
+
+/// User data for the `wl_display.sync` queued when keyboard focus returns to a
+/// seat holding undecided selection candidates (R6-1).
+#[derive(Debug, Clone)]
+pub(crate) struct FocusEnterSyncData {
+    seat: ObjectId,
+    focus_epoch: u64,
+}
+
+impl FocusEnterSyncData {
+    pub(crate) fn new(seat: ObjectId, focus_epoch: u64) -> Self {
+        Self { seat, focus_epoch }
+    }
+}
+
+impl Dispatch<WlCallback, FocusEnterSyncData> for WinitState {
+    fn event(
+        state: &mut WinitState,
+        _: &WlCallback,
+        event: <WlCallback as Proxy>::Event,
+        data: &FocusEnterSyncData,
+        _: &Connection,
+        _: &QueueHandle<WinitState>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.settle_undecided_on_focus_return(&data.seat, data.focus_epoch);
         }
     }
 }
@@ -1203,13 +1289,14 @@ impl WinitState {
         seat: &ObjectId,
         mimes: Option<&[String]>,
     ) {
-        match selection {
+        let matched = match selection {
             Selection::Clipboard => {
-                self.data_transfer_state.clipboard_selection.reconcile(seat, mimes);
+                self.data_transfer_state.clipboard_selection.reconcile(seat, mimes)
             },
-            Selection::Primary => {
-                self.data_transfer_state.primary_selection.reconcile(seat, mimes);
-            },
+            Selection::Primary => self.data_transfer_state.primary_selection.reconcile(seat, mimes),
+        };
+        if matched && let Some(seat_state) = self.seats.get(seat) {
+            seat_state.mark_echoes();
         }
     }
 
@@ -1263,8 +1350,7 @@ impl WinitState {
         let (seat_id, serial, focus_epoch) = self
             .focused_seat_entry()
             .and_then(|(seat_id, seat)| {
-                seat.latest_selection_serial()
-                    .map(|serial| (seat_id, serial, seat.focus_epoch()))
+                seat.latest_selection_serial().map(|serial| (seat_id, serial, seat.focus_epoch()))
             })
             .ok_or(SelectionError::NoFocus)?;
 
@@ -1345,20 +1431,36 @@ impl WinitState {
             Selection::Clipboard => {
                 self.data_transfer_state.clipboard_selection.candidate_seat(token)
             },
-            Selection::Primary => {
-                self.data_transfer_state.primary_selection.candidate_seat(token)
-            },
+            Selection::Primary => self.data_transfer_state.primary_selection.candidate_seat(token),
         };
         let Some(seat) = seat else { return };
-        let focus_epoch = self.seats.get(&seat).map(|seat| seat.focus_epoch()).unwrap_or(0);
+        let (focus_epoch, echo_behavior) = self
+            .seats
+            .get(&seat)
+            .map(|seat| (seat.focus_epoch(), seat.echo_behavior()))
+            .unwrap_or((0, crate::seat::SeatEchoBehavior::Unknown));
         match selection {
-            Selection::Clipboard => {
-                self.data_transfer_state.clipboard_selection.settle(token, focus_epoch)
-            },
+            Selection::Clipboard => self.data_transfer_state.clipboard_selection.settle(
+                token,
+                focus_epoch,
+                echo_behavior,
+            ),
             Selection::Primary => {
-                self.data_transfer_state.primary_selection.settle(token, focus_epoch)
+                self.data_transfer_state.primary_selection.settle(token, focus_epoch, echo_behavior)
             },
         }
+    }
+
+    /// Settle any undecided selection candidates on `seat` after keyboard focus
+    /// returns and a `wl_display.sync` finishes with the same focus epoch (R6-1).
+    fn settle_undecided_on_focus_return(&mut self, seat: &ObjectId, expected_epoch: u64) {
+        let Some(seat_state) = self.seats.get(seat) else { return };
+        if seat_state.focus_epoch() != expected_epoch {
+            return;
+        }
+        let echo_behavior = seat_state.echo_behavior();
+        self.data_transfer_state.clipboard_selection.settle_undecided_on_seat(seat, echo_behavior);
+        self.data_transfer_state.primary_selection.settle_undecided_on_seat(seat, echo_behavior);
     }
 
     /// Disown `selection` only when this process owns it.
@@ -1401,7 +1503,8 @@ impl WinitState {
                     return Ok(SelectionRelease::ReleasedWhileUnfocused);
                 };
                 if seat_id == seat
-                    && let Some(device) = self.seats.get(&seat_id).and_then(|seat| seat.data_device())
+                    && let Some(device) =
+                        self.seats.get(&seat_id).and_then(|seat| seat.data_device())
                 {
                     device.unset_selection(serial);
                 }
@@ -1713,6 +1816,11 @@ impl WinitState {
 }
 
 impl DataTransferState {
+    pub(crate) fn has_undecided_on_seat(&self, seat: &ObjectId) -> bool {
+        self.clipboard_selection.has_undecided_on(seat)
+            || self.primary_selection.has_undecided_on(seat)
+    }
+
     pub(crate) fn settle_drops(&mut self) {
         for session in self.drags.values_mut() {
             if session.phase == Phase::Dropped {
@@ -2104,7 +2212,15 @@ mod selection_slot_tests {
     }
 
     fn current_token(slot: &SelectionSlot<SelectionToken>) -> Option<u64> {
-        slot.current.as_ref().map(|entry| entry.token.0)
+        slot.current.last().map(|entry| entry.token.0)
+    }
+
+    fn current_token_for(slot: &SelectionSlot<SelectionToken>, seat: &ObjectId) -> Option<u64> {
+        slot.current.iter().rev().find(|entry| &entry.seat == seat).map(|entry| entry.token.0)
+    }
+
+    fn dummy_value() -> Box<dyn winit_core::data_transfer::DataTransferSend> {
+        Box::new(winit_core::data_transfer::DataTransferSendBuilder::new(()))
     }
 
     #[test]
@@ -2112,11 +2228,11 @@ mod selection_slot_tests {
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.current = Some(entry(SelectionToken(1), &seat));
+        slot.current.push(entry(SelectionToken(1), &seat));
         slot.pending.push(fixture.candidate(SelectionToken(2), &seat));
         slot.pending.push(fixture.candidate(SelectionToken(3), &seat));
 
-        slot.reconcile(&seat, Some(&echo(&[3])));
+        assert!(slot.reconcile(&seat, Some(&echo(&[3]))));
 
         assert_eq!(current_token(&slot), Some(3));
         assert!(pending_tokens(&slot).is_empty());
@@ -2127,31 +2243,50 @@ mod selection_slot_tests {
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.current = Some(entry(SelectionToken(1), &seat));
+        slot.current.push(entry(SelectionToken(1), &seat));
         slot.pending.push(fixture.candidate(SelectionToken(2), &seat));
 
         // No echo named source 2 and source 1 is still live: the compositor
         // silently ignored the store. The live channel keeps serving, now
         // under the newest token, so own reads see the newest value (R4-2).
-        slot.settle(SelectionToken(2), 7);
+        slot.settle(SelectionToken(2), 7, crate::seat::SeatEchoBehavior::Echoes);
 
         assert_eq!(current_token(&slot), Some(2));
         assert!(pending_tokens(&slot).is_empty());
     }
 
     #[test]
-    fn rejected_candidate_without_a_live_source_is_not_owned() {
+    fn rejected_candidate_without_a_live_source_is_not_owned_when_seat_echoes() {
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
+        slot.value = Some(dummy_value());
         slot.pending.push(fixture.candidate(SelectionToken(1), &seat));
 
-        // No echo and the seat never lost focus: the compositor ignored the
-        // store, so this process does not own the selection (R4-1).
-        slot.settle(SelectionToken(1), 7);
+        // No echo, seat never lost focus, and compositor is known to echo:
+        // the compositor ignored the store, so drop it and clear value (R4-1, N-b).
+        slot.settle(SelectionToken(1), 7, crate::seat::SeatEchoBehavior::Echoes);
 
         assert!(slot.is_empty());
+        assert!(slot.value.is_none());
         assert_eq!(slot.token_for_seat(&seat), None);
+    }
+
+    #[test]
+    fn silent_store_stays_owned_while_seat_echo_behavior_is_unknown() {
+        let fixture = Fixture::new();
+        let seat = fixture.seat(2);
+        let mut slot = SelectionSlot::default();
+        slot.value = Some(dummy_value());
+        slot.pending.push(fixture.candidate(SelectionToken(1), &seat));
+
+        // On an untested compositor that never echoes markers back to the
+        // owner (SeatEchoBehavior::Unknown), silence stays owned optimistically (R6-2).
+        slot.settle(SelectionToken(1), 7, crate::seat::SeatEchoBehavior::Unknown);
+
+        assert_eq!(slot.token_for_seat(&seat), Some(SelectionToken(1)));
+        assert!(slot.value.is_some());
+        assert!(slot.pending[0].undecided);
     }
 
     #[test]
@@ -2159,29 +2294,40 @@ mod selection_slot_tests {
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.current = Some(entry(SelectionToken(1), &seat));
+        slot.current.push(entry(SelectionToken(1), &seat));
         let mut candidate = fixture.candidate(SelectionToken(2), &seat);
         candidate.entry.mime_types = vec!["image/png".to_owned()];
         slot.pending.push(candidate);
 
-        slot.settle(SelectionToken(2), 7);
+        slot.settle(SelectionToken(2), 7, crate::seat::SeatEchoBehavior::Echoes);
 
         assert_eq!(current_token(&slot), Some(1));
         assert!(pending_tokens(&slot).is_empty());
     }
 
     #[test]
-    fn focus_changed_candidate_stays_undecided() {
+    fn focus_changed_candidate_stays_undecided_and_settles_on_focus_return() {
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
+        slot.value = Some(dummy_value());
         slot.pending.push(fixture.candidate(SelectionToken(1), &seat));
 
         // The seat lost focus before the sync, so silence decides nothing.
-        slot.settle(SelectionToken(1), 8);
+        slot.settle(SelectionToken(1), 8, crate::seat::SeatEchoBehavior::Echoes);
 
         assert_eq!(pending_tokens(&slot), vec![1]);
         assert!(slot.pending[0].undecided);
+        assert!(slot.has_undecided_on(&seat));
+
+        // Focus returns; compositor sends a foreign offer (no marker match),
+        // then the focus-enter sync finishes -> undecided candidate is dropped (R6-1).
+        assert!(!slot.reconcile(&seat, Some(&["text/plain".to_owned()])));
+        slot.settle_undecided_on_seat(&seat, crate::seat::SeatEchoBehavior::Echoes);
+
+        assert!(slot.is_empty());
+        assert!(slot.value.is_none());
+        assert_eq!(slot.token_for_seat(&seat), None);
     }
 
     #[test]
@@ -2192,8 +2338,8 @@ mod selection_slot_tests {
         slot.pending.push(fixture.candidate(SelectionToken(1), &seat));
         slot.pending.push(fixture.candidate(SelectionToken(2), &seat));
 
-        slot.settle(SelectionToken(1), 8);
-        slot.settle(SelectionToken(2), 8);
+        slot.settle(SelectionToken(1), 8, crate::seat::SeatEchoBehavior::Echoes);
+        slot.settle(SelectionToken(2), 8, crate::seat::SeatEchoBehavior::Echoes);
 
         assert_eq!(pending_tokens(&slot), vec![2]);
     }
@@ -2203,16 +2349,33 @@ mod selection_slot_tests {
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.current = Some(entry(SelectionToken(1), &seat));
+        slot.current.push(entry(SelectionToken(1), &seat));
         slot.pending.push(fixture.candidate(SelectionToken(2), &seat));
         slot.pending.push(fixture.candidate(SelectionToken(3), &seat));
 
         // Source 2's sync fires first and is rejected; the newer source 3 is
         // still unresolved and must survive.
-        slot.settle(SelectionToken(2), 7);
+        slot.settle(SelectionToken(2), 7, crate::seat::SeatEchoBehavior::Echoes);
 
         assert_eq!(current_token(&slot), Some(2));
         assert_eq!(pending_tokens(&slot), vec![3]);
+    }
+
+    #[test]
+    fn promoting_on_one_seat_preserves_other_seats_live_current() {
+        let fixture = Fixture::new();
+        let seat_a = fixture.seat(2);
+        let seat_b = fixture.seat(3);
+        let mut slot = SelectionSlot::default();
+        slot.current.push(entry(SelectionToken(1), &seat_a));
+        slot.pending.push(fixture.candidate(SelectionToken(2), &seat_b));
+
+        assert!(slot.reconcile(&seat_b, Some(&echo(&[2]))));
+
+        assert_eq!(current_token_for(&slot, &seat_a), Some(1));
+        assert_eq!(current_token_for(&slot, &seat_b), Some(2));
+        assert_eq!(slot.token_for_seat(&seat_a), Some(SelectionToken(1)));
+        assert_eq!(slot.token_for_seat(&seat_b), Some(SelectionToken(2)));
     }
 
     #[test]
@@ -2220,12 +2383,12 @@ mod selection_slot_tests {
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.current = Some(entry(SelectionToken(1), &seat));
+        slot.current.push(entry(SelectionToken(1), &seat));
 
         // An incoming offer is not a liveness signal for our own source;
         // only its `cancelled` event proves a foreign takeover.
-        slot.reconcile(&seat, Some(&["text/plain".to_owned()]));
-        slot.reconcile(&seat, None);
+        assert!(!slot.reconcile(&seat, Some(&["text/plain".to_owned()])));
+        assert!(!slot.reconcile(&seat, None));
 
         assert_eq!(current_token(&slot), Some(1));
     }
@@ -2235,7 +2398,7 @@ mod selection_slot_tests {
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.current = Some(entry(SelectionToken(1), &seat));
+        slot.current.push(entry(SelectionToken(1), &seat));
         slot.pending.push(fixture.candidate(SelectionToken(2), &seat));
 
         assert!(slot.cancel(|source| *source == SelectionToken(2)));
@@ -2253,7 +2416,7 @@ mod selection_slot_tests {
         let seat_a = fixture.seat(2);
         let seat_b = fixture.seat(3);
         let mut slot = SelectionSlot::default();
-        slot.current = Some(entry(SelectionToken(1), &seat_a));
+        slot.current.push(entry(SelectionToken(1), &seat_a));
         slot.pending.push(fixture.candidate(SelectionToken(2), &seat_b));
 
         slot.clear_seat(&seat_b);
@@ -2271,7 +2434,7 @@ mod selection_slot_tests {
         let seat_b = fixture.seat(3);
         let mut slot = SelectionSlot::default();
         assert_eq!(slot.newest_seat(), None);
-        slot.current = Some(entry(SelectionToken(1), &seat_a));
+        slot.current.push(entry(SelectionToken(1), &seat_a));
         slot.pending.push(fixture.candidate(SelectionToken(2), &seat_b));
 
         assert_eq!(slot.newest_seat(), Some(seat_a.clone()));
@@ -2289,7 +2452,7 @@ mod selection_slot_tests {
         let seat_a = fixture.seat(2);
         let seat_b = fixture.seat(3);
         let mut slot = SelectionSlot::default();
-        slot.current = Some(entry(SelectionToken(1), &seat_a));
+        slot.current.push(entry(SelectionToken(1), &seat_a));
 
         assert_eq!(slot.token_for_seat(&seat_a), Some(SelectionToken(1)));
         assert_eq!(slot.token_for_seat(&seat_b), None);

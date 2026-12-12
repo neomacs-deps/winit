@@ -81,6 +81,24 @@ impl SeatSerials {
     }
 }
 
+/// Whether this seat's compositor has been observed echoing our selection
+/// marker MIME back to us on `set_selection`.
+///
+/// Compositors such as Weston, wlroots, mutter and KWin echo the new selection
+/// offer to the focused owner before `wl_display.sync` completes, so silence
+/// while focused proves the store was rejected. Untested compositors that
+/// accept a store without echoing it back must stay on GNU's optimistic model
+/// until an echo has actually been observed on this seat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SeatEchoBehavior {
+    /// No marker echo observed on this seat yet; treat silence optimistically.
+    #[default]
+    Unknown,
+    /// At least one marker echo has been observed on this seat; silence while
+    /// focused proves rejection.
+    Echoes,
+}
+
 #[derive(Debug, Default)]
 pub struct WinitSeatState {
     /// Registry global key for this seat, used to match across `wl_seat` proxies.
@@ -138,6 +156,9 @@ pub struct WinitSeatState {
     /// store, so a compositor that accepted it must have echoed its marker
     /// before the sync; silence therefore means the store was rejected.
     pub(crate) focus_epoch: Cell<u64>,
+
+    /// Learned echo behavior for this seat's compositor.
+    echo_behavior: Cell<SeatEchoBehavior>,
 }
 
 impl WinitSeatState {
@@ -164,6 +185,16 @@ impl WinitSeatState {
     /// The seat's current keyboard-focus epoch.
     pub(crate) fn focus_epoch(&self) -> u64 {
         self.focus_epoch.get()
+    }
+
+    /// Whether this seat has echoed at least one of our selection markers.
+    pub(crate) fn echo_behavior(&self) -> SeatEchoBehavior {
+        self.echo_behavior.get()
+    }
+
+    /// Latch that this seat's compositor echoes accepted selection markers.
+    pub(crate) fn mark_echoes(&self) {
+        self.echo_behavior.set(SeatEchoBehavior::Echoes);
     }
 
     pub(crate) fn keyboard_focus(&self) -> Option<(WindowId, u64)> {
