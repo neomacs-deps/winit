@@ -59,7 +59,13 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     warn!("unknown keymap format 0x{:x}", value)
                 },
             },
-            WlKeyboardEvent::Enter { surface, .. } => {
+            WlKeyboardEvent::Enter { serial, surface, .. } => {
+                // `wl_keyboard.enter` carries an input serial, and it is the
+                // serial a freshly focused client must use for
+                // `wl_data_device.set_selection`. Without it a client that has
+                // not yet received a key or button event cannot own the
+                // clipboard.
+                seat_state.latest_input_serial.set(Some(serial));
                 let window_id = crate::make_wid(&surface);
 
                 // Mark the window as focused.
