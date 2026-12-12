@@ -189,6 +189,15 @@ impl WinitState {
         });
         let seat_state = SeatState::new(globals, queue_handle);
 
+        // `SeatState::new` binds every `wl_seat` global in registry order, so
+        // zipping the names with the bound seats assigns each seat its own
+        // global name. Assert the invariant instead of relying on it silently.
+        assert_eq!(
+            seat_globals.len(),
+            seat_state.seats().count(),
+            "SeatState must bind exactly one seat per wl_seat global"
+        );
+
         let mut seats = HashMap::default();
         let mut seat_globals = seat_globals.into_iter();
         for seat in seat_state.seats() {

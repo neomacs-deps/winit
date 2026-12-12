@@ -53,7 +53,8 @@ use super::output::MonitorHandle;
 use super::state::{WindowCompositorUpdate, WinitState};
 use super::window::state::FrameCallbackState;
 use super::{
-    Selection, SelectionError, SelectionOffer, SelectionOwnership, SelectionToken, WindowId,
+    Selection, SelectionError, SelectionOffer, SelectionOwnership, SelectionRelease,
+    SelectionToken, WindowId,
 };
 
 type WaylandDispatcher = calloop::Dispatcher<'static, WaylandSource<WinitState>, WinitState>;
@@ -842,7 +843,11 @@ impl RootActiveEventLoop for ActiveEventLoop {
     }
 
     fn set_clipboard(&self, send_data: Box<dyn DataTransferSend>) -> Result<(), TransferError> {
-        self.state.borrow_mut().set_clipboard(&self.queue_handle, send_data)
+        self.state.borrow_mut().set_clipboard(
+            &self.handle.connection,
+            &self.queue_handle,
+            send_data,
+        )
     }
 
     fn clear_clipboard(&self) -> Result<(), TransferError> {
@@ -867,7 +872,11 @@ impl PrimarySelectionExt for ActiveEventLoop {
         &self,
         send_data: Box<dyn DataTransferSend>,
     ) -> Result<(), TransferError> {
-        self.state.borrow_mut().set_primary_selection(&self.queue_handle, send_data)
+        self.state.borrow_mut().set_primary_selection(
+            &self.handle.connection,
+            &self.queue_handle,
+            send_data,
+        )
     }
 }
 
@@ -969,10 +978,18 @@ impl ActiveEventLoop {
         selection: Selection,
         send_data: Box<dyn DataTransferSend>,
     ) -> Result<SelectionToken, SelectionError> {
-        self.state.borrow_mut().set_selection(selection, &self.queue_handle, send_data)
+        self.state.borrow_mut().set_selection(
+            &self.handle.connection,
+            selection,
+            &self.queue_handle,
+            send_data,
+        )
     }
 
-    pub(crate) fn clear_selection(&self, selection: Selection) -> Result<bool, SelectionError> {
+    pub(crate) fn clear_selection(
+        &self,
+        selection: Selection,
+    ) -> Result<SelectionRelease, SelectionError> {
         self.state.borrow_mut().clear_selection(selection)
     }
 

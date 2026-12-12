@@ -5,7 +5,8 @@ use std::ffi::OsStr;
 use std::io::{self, BufRead, Cursor, ErrorKind, Write};
 use std::ops::{BitOr, Deref};
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{fmt, mem};
 
@@ -33,18 +34,19 @@ use sctk::reexports::client::backend::ObjectId;
 use sctk::reexports::protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1;
 use sctk::reexports::protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 use sctk::shell::WaylandSurface;
+use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_data_device::WlDataDevice;
 use wayland_client::protocol::wl_data_device_manager::DndAction as WlDndAction;
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
 use wayland_client::protocol::wl_data_source::WlDataSource;
 use wayland_client::protocol::wl_shm::Format;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use winit_core::data_transfer::{
     DataTransfer, DataTransferId, DataTransferSend, SendData, TransferType, TypeHint, TypedData,
 };
 use winit_core::error::{NotSupportedError, TransferError, UnknownTransfer,FetchError};
-use crate::{Selection, SelectionError, SelectionOwnership, SelectionToken};
+use crate::{Selection, SelectionError, SelectionOwnership, SelectionRelease, SelectionToken};
 use winit_core::event::WindowEvent;
 use winit_core::event_loop::{AsyncRequestSerial, DndAction, DragIcon};
 use winit_core::icon::RgbaIcon;
@@ -456,6 +458,8 @@ impl Session<'_> {
 /// passes.
 const SEND_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 const SEND_TOTAL_TIMEOUT: Duration = Duration::from_millis(4_500);
+/// How often the writer watchdog checks the idle deadline.
+const SEND_IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 /// One outgoing selection source this process created.
 struct SourceEntry<S> {
@@ -469,20 +473,36 @@ struct SourceEntry<S> {
     data: Box<dyn DataTransferSend>,
 }
 
-/// The current and candidate outgoing sources for one selection.
+/// One store awaiting the compositor's decision.
+struct Candidate<S> {
+    entry: SourceEntry<S>,
+    /// Done callback of the `wl_display.sync` queued right after this store.
+    ///
+    /// Requests are processed in order, so when this fires the compositor has
+    /// either echoed the source's marker (the echo event was queued first and
+    /// is already dispatched) or silently ignored the store. A previous
+    /// source that the compositor replaced was cancelled before the store.
+    /// The proxy is kept alive so the done event always has a live object.
+    _sync: WlCallback,
+}
+
+/// The accepted and unresolved outgoing sources for one selection.
 ///
-/// `current` is the source the compositor's echoed offer last confirmed.
-/// `pending` is a newer store awaiting that echo. A rejected candidate leaves
-/// `current` intact and destroys only the candidate; only `cancelled` clears
-/// `current`.
+/// `current` is a source the compositor's echoed offer confirmed. `pending`
+/// holds every store whose sync has not decided it yet, oldest first; a newer
+/// store never destroys an unresolved older candidate. When a candidate's
+/// sync fires while `current` is still live and no echo named it, the
+/// compositor silently rejected the store (Weston, mutter and wlroots ignore
+/// non-newer serials): the candidate is destroyed and `current` stays the
+/// owner. Only `cancelled` clears `current`.
 struct SelectionSlot<S> {
     current: Option<SourceEntry<S>>,
-    pending: Option<SourceEntry<S>>,
+    pending: Vec<Candidate<S>>,
 }
 
 impl<S> Default for SelectionSlot<S> {
     fn default() -> Self {
-        Self { current: None, pending: None }
+        Self { current: None, pending: Vec::new() }
     }
 }
 
@@ -491,70 +511,156 @@ impl<S> std::fmt::Debug for SelectionSlot<S> {
         formatter
             .debug_struct("SelectionSlot")
             .field("current", &self.current.as_ref().map(|entry| entry.token))
-            .field("pending", &self.pending.as_ref().map(|entry| entry.token))
+            .field(
+                "pending",
+                &self.pending.iter().map(|candidate| candidate.entry.token).collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
 
 impl<S> SelectionSlot<S> {
     fn token(&self) -> Option<SelectionToken> {
-        self.pending.as_ref().or(self.current.as_ref()).map(|entry| entry.token)
+        self.pending
+            .last()
+            .map(|candidate| candidate.entry.token)
+            .or_else(|| self.current.as_ref().map(|entry| entry.token))
+    }
+
+    /// The token that owns `selection` for `seat`, if this process does.
+    ///
+    /// A selection is per seat; a source this process stores on another seat
+    /// says nothing about the focused seat's selection.
+    fn token_for_seat(&self, seat: &ObjectId) -> Option<SelectionToken> {
+        self.pending
+            .iter()
+            .rev()
+            .find(|candidate| &candidate.entry.seat == seat)
+            .map(|candidate| candidate.entry.token)
+            .or_else(|| {
+                self.current.as_ref().filter(|entry| &entry.seat == seat).map(|entry| entry.token)
+            })
     }
 
     fn is_empty(&self) -> bool {
-        self.current.is_none() && self.pending.is_none()
-    }
-
-    fn seat(&self) -> Option<&ObjectId> {
-        self.pending.as_ref().or(self.current.as_ref()).map(|entry| &entry.seat)
+        self.current.is_none() && self.pending.is_empty()
     }
 
     fn data_mut(&mut self, matches: impl Fn(&S) -> bool) -> Option<&mut dyn DataTransferSend> {
-        if let Some(entry) = self.pending.as_mut().filter(|entry| matches(&entry.source)) {
-            return Some(&mut *entry.data);
+        if let Some(candidate) =
+            self.pending.iter_mut().rev().find(|candidate| matches(&candidate.entry.source))
+        {
+            return Some(&mut *candidate.entry.data);
         }
         let entry = self.current.as_mut().filter(|entry| matches(&entry.source))?;
         Some(&mut *entry.data)
     }
 
     fn cancel(&mut self, matches: impl Fn(&S) -> bool) -> bool {
-        let pending = self.pending.as_ref().is_some_and(|entry| matches(&entry.source));
-        if pending {
-            self.pending = None;
-        }
+        let pending = self.pending.len();
+        self.pending.retain(|candidate| !matches(&candidate.entry.source));
         let current = self.current.as_ref().is_some_and(|entry| matches(&entry.source));
         if current {
             self.current = None;
         }
-        pending || current
+        pending != self.pending.len() || current
     }
 
     fn clear(&mut self) {
-        self.pending = None;
+        self.pending.clear();
         self.current = None;
     }
 
-    /// Promote the candidate whose marker the compositor echoed.
+    /// Drop every source owned on `seat`, after that seat disappeared.
+    fn clear_seat(&mut self, seat: &ObjectId) {
+        self.pending.retain(|candidate| &candidate.entry.seat != seat);
+        if self.current.as_ref().is_some_and(|entry| &entry.seat == seat) {
+            self.current = None;
+        }
+    }
+
+    /// Decide one candidate when its `wl_display.sync` completes.
     ///
-    /// An echo that does not name the candidate proves nothing: the compositor
-    /// may not have processed the store yet, and a selection offer is not a
-    /// liveness signal for this process's own source. Only the source's
-    /// `cancelled` event clears an entry (GNU `pgtkselect.c:236-243`), so
-    /// ownership can never be inferred from an incoming offer.
-    fn reconcile(&mut self, mimes: Option<&[String]>) {
-        let Some(mimes) = mimes else { return };
-        let Some(pending) = self.pending.as_ref() else {
+    /// If `current` is still live the compositor echoed no marker for this
+    /// candidate, so it was silently rejected: destroying the candidate
+    /// leaves the accepted source intact. Without a live `current` the store
+    /// is unresolved (no echo, no cancellation yet) and stays optimistic.
+    fn settle(&mut self, token: SelectionToken) {
+        let Some(index) = self.pending.iter().position(|candidate| candidate.entry.token == token)
+        else {
             return;
         };
-        if mimes.iter().any(|mime| mime == &pending.marker) {
-            let pending = self.pending.take().expect("pending entry exists");
-            self.current = Some(pending);
+        if self.current.is_some() {
+            self.pending.remove(index);
         }
+    }
+
+    /// Promote the candidate whose marker the compositor echoed for `seat`.
+    ///
+    /// An echo that does not name any candidate proves nothing: the
+    /// compositor may not have processed the store yet, and a selection offer
+    /// is not a liveness signal. Promotion also retires every older candidate
+    /// on the same seat: the compositor can service only one of them.
+    fn reconcile(&mut self, seat: &ObjectId, mimes: Option<&[String]>) {
+        let Some(mimes) = mimes else { return };
+        let Some(index) = self.pending.iter().rposition(|candidate| {
+            &candidate.entry.seat == seat
+                && mimes.iter().any(|mime| mime == &candidate.entry.marker)
+        }) else {
+            return;
+        };
+        let candidate = self.pending.remove(index);
+        // Entries before `index` were stored before the accepted one on the
+        // same seat: the compositor services one selection, so those sources
+        // are superseded and dropped here.
+        self.pending = self
+            .pending
+            .drain(..)
+            .enumerate()
+            .filter_map(|(position, entry)| {
+                (&entry.entry.seat != seat || position >= index).then_some(entry)
+            })
+            .collect();
+        self.current = Some(candidate.entry);
     }
 }
 
 fn marker_mime(token: SelectionToken) -> String {
-    format!("application/x-neomacs-selection-owner-{}-{}", std::process::id(), token.0)
+    format!("application/x-neomacs-selection-owner-{:016x}-{}", marker_nonce(), token.0)
+}
+
+/// A per-process random nonce for marker MIMEs.
+///
+/// A pid is not unique across pid namespaces, so two sandboxed instances
+/// could otherwise mint the same marker. `RandomState` seeds from the OS.
+fn marker_nonce() -> u64 {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    use std::sync::OnceLock;
+
+    static NONCE: OnceLock<u64> = OnceLock::new();
+    *NONCE.get_or_init(|| RandomState::new().build_hasher().finish())
+}
+
+/// User data for the `wl_display.sync` queued after one selection store.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SelectionSyncData {
+    selection: Selection,
+    token: SelectionToken,
+}
+
+impl Dispatch<WlCallback, SelectionSyncData> for WinitState {
+    fn event(
+        state: &mut WinitState,
+        _: &WlCallback,
+        event: <WlCallback as Proxy>::Event,
+        data: &SelectionSyncData,
+        _: &Connection,
+        _: &QueueHandle<WinitState>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.settle_selection(data.selection, data.token);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -586,6 +692,28 @@ impl DataTransferState {
         if let Some(session) = self.session_mut(id) {
             session.fetch_completed(serial);
         }
+    }
+
+    /// Forget everything a removed seat owned.
+    ///
+    /// Incoming transfer sessions are keyed by that seat's data devices, and
+    /// outgoing sources stored on it can never be confirmed or cancelled
+    /// again, so all of it goes with the seat.
+    pub(crate) fn remove_seat(
+        &mut self,
+        seat: &ObjectId,
+        data_device_id: Option<ObjectId>,
+        primary_device_id: Option<ObjectId>,
+    ) {
+        if let Some(device_id) = data_device_id {
+            self.clipboards.remove(&device_id);
+            self.drags.remove(&device_id);
+        }
+        if let Some(device_id) = primary_device_id {
+            self.primary_selections.remove(&device_id);
+        }
+        self.clipboard_selection.clear_seat(seat);
+        self.primary_selection.clear_seat(seat);
     }
 
     fn send_data_mut(&mut self, source: &WlDataSource) -> Option<&mut dyn DataTransferSend> {
@@ -724,11 +852,13 @@ impl WinitState {
         }
 
         let started = Instant::now();
-        let mut last_progress = started;
+        let last_progress = Arc::new(Mutex::new(started));
+        let finished = Arc::new(AtomicBool::new(false));
+        let writer_progress = Arc::clone(&last_progress);
+        let writer_finished = Arc::clone(&finished);
         let Ok(writer_token) = self.loop_handle.insert_source(fd, move |_, file, _| {
-            if started.elapsed() >= SEND_TOTAL_TIMEOUT
-                || last_progress.elapsed() >= SEND_IDLE_TIMEOUT
-            {
+            if started.elapsed() >= SEND_TOTAL_TIMEOUT {
+                writer_finished.store(true, Ordering::Relaxed);
                 return PostAction::Remove;
             }
 
@@ -736,23 +866,34 @@ impl WinitState {
             let file = unsafe { file.get_mut() };
             loop {
                 let Ok(encoded_bytes) = encoder.fill_buf() else {
+                    writer_finished.store(true, Ordering::Relaxed);
                     return PostAction::Remove;
                 };
                 if encoded_bytes.is_empty() {
+                    writer_finished.store(true, Ordering::Relaxed);
                     return PostAction::Remove;
                 }
 
                 match file.write(encoded_bytes) {
-                    Ok(0) => return PostAction::Remove,
+                    Ok(0) => {
+                        writer_finished.store(true, Ordering::Relaxed);
+                        return PostAction::Remove;
+                    },
                     Ok(consumed) => {
                         encoder.consume(consumed);
-                        last_progress = Instant::now();
+                        if let Ok(mut progress) = writer_progress.lock() {
+                            *progress = Instant::now();
+                        }
+                        writer_finished.store(false, Ordering::Relaxed);
                     },
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         return PostAction::Continue;
                     },
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => return PostAction::Remove,
+                    Err(_) => {
+                        writer_finished.store(true, Ordering::Relaxed);
+                        return PostAction::Remove;
+                    },
                 }
             }
         }) else {
@@ -760,15 +901,40 @@ impl WinitState {
         };
 
         // A reader that stops draining the pipe produces no further readiness
-        // events, so the callback's own deadlines never run. This timer
-        // removes the registered writer at the hard deadline regardless; a
-        // transfer that already finished makes the removal a no-op.
-        let loop_handle = self.loop_handle.clone();
+        // events, so a deadline check inside the writer callback can never
+        // run. The hard timer bounds the whole transfer; the watchdog enforces
+        // the idle deadline even without writability, and both make removal of
+        // an already-finished writer a no-op.
+        let hard_handle = self.loop_handle.clone();
+        let hard_finished = Arc::clone(&finished);
         let _ = self.loop_handle.insert_source(
             Timer::from_duration(SEND_TOTAL_TIMEOUT),
             move |_, _, _| {
-                loop_handle.remove(writer_token);
+                hard_handle.remove(writer_token);
+                hard_finished.store(true, Ordering::Relaxed);
                 TimeoutAction::Drop
+            },
+        );
+
+        let idle_handle = self.loop_handle.clone();
+        let idle_progress = Arc::clone(&last_progress);
+        let idle_finished = Arc::clone(&finished);
+        let _ = self.loop_handle.insert_source(
+            Timer::from_duration(SEND_IDLE_CHECK_INTERVAL),
+            move |_, _, _| {
+                if idle_finished.load(Ordering::Relaxed) {
+                    return TimeoutAction::Drop;
+                }
+                let idle = idle_progress
+                    .lock()
+                    .map(|progress| progress.elapsed() >= SEND_IDLE_TIMEOUT)
+                    .unwrap_or(false);
+                if idle {
+                    idle_handle.remove(writer_token);
+                    idle_finished.store(true, Ordering::Relaxed);
+                    return TimeoutAction::Drop;
+                }
+                TimeoutAction::ToDuration(SEND_IDLE_CHECK_INTERVAL)
             },
         );
     }
@@ -941,7 +1107,7 @@ impl WinitState {
     }
 
     /// Reconcile the outgoing source slot with the selection the compositor
-    /// echoed for `seat`. Only the seat that owns the source may decide it.
+    /// echoed for `seat`. Only that seat's candidates are considered.
     fn reconcile_selection(
         &mut self,
         selection: Selection,
@@ -950,35 +1116,33 @@ impl WinitState {
     ) {
         match selection {
             Selection::Clipboard => {
-                let slot = &mut self.data_transfer_state.clipboard_selection;
-                if slot.seat() == Some(seat) {
-                    slot.reconcile(mimes);
-                }
+                self.data_transfer_state.clipboard_selection.reconcile(seat, mimes);
             },
             Selection::Primary => {
-                let slot = &mut self.data_transfer_state.primary_selection;
-                if slot.seat() == Some(seat) {
-                    slot.reconcile(mimes);
-                }
+                self.data_transfer_state.primary_selection.reconcile(seat, mimes);
             },
         }
     }
 
-    /// Ownership is a property of this process's outgoing source, never of an
-    /// incoming offer. An awaiting candidate is reported as owned until the
-    /// compositor's echo decides it.
+    /// Ownership is a property of this process's outgoing source on the
+    /// focused seat, never of an incoming offer. An unresolved candidate is
+    /// reported as owned until its sync settles it.
     pub(crate) fn selection_ownership(&self, selection: Selection) -> SelectionOwnership {
+        let Some((seat_id, seat)) = self.focused_seat_entry() else {
+            return SelectionOwnership::Unobservable;
+        };
         let token = match selection {
-            Selection::Clipboard => self.data_transfer_state.clipboard_selection.token(),
-            Selection::Primary => self.data_transfer_state.primary_selection.token(),
+            Selection::Clipboard => {
+                self.data_transfer_state.clipboard_selection.token_for_seat(&seat_id)
+            },
+            Selection::Primary => {
+                self.data_transfer_state.primary_selection.token_for_seat(&seat_id)
+            },
         };
         if let Some(token) = token {
             return SelectionOwnership::Owned(token);
         }
 
-        let Some((_, seat)) = self.focused_seat_entry() else {
-            return SelectionOwnership::Unobservable;
-        };
         let has_offer = match selection {
             Selection::Clipboard => seat
                 .data_device()
@@ -996,11 +1160,13 @@ impl WinitState {
 
     /// Store `send_data` as `selection` and return the candidate's token.
     ///
-    /// The previous source is kept until the compositor's echoed offer names
-    /// the candidate marker; a rejected candidate leaves the previous source
-    /// and its cached text intact.
+    /// The store is followed by a `wl_display.sync`. When that callback fires,
+    /// requests are processed in order, so the compositor has either echoed
+    /// the candidate's marker or silently ignored the store; the slot then
+    /// keeps the accepted `current` source or destroys the rejected candidate.
     pub(crate) fn set_selection(
         &mut self,
+        connection: &Connection,
         selection: Selection,
         queue_handle: &QueueHandle<Self>,
         send_data: Box<dyn DataTransferSend>,
@@ -1016,6 +1182,7 @@ impl WinitState {
             send_data.available_types().into_iter().flat_map(MimeType::from_dyn).collect();
         mime_types.push(MimeType::parse(marker.clone()));
 
+        let sync_data = SelectionSyncData { selection, token };
         match selection {
             Selection::Clipboard => {
                 let manager =
@@ -1024,8 +1191,11 @@ impl WinitState {
                 let device = seat.data_device().ok_or(SelectionError::NotSupported)?;
                 let source = manager.create_copy_paste_source(queue_handle, mime_types);
                 source.set_selection(device, serial);
-                self.data_transfer_state.clipboard_selection.pending =
-                    Some(SourceEntry { token, marker, seat: seat_id, source, data: send_data });
+                let sync = connection.display().sync(queue_handle, sync_data);
+                self.data_transfer_state.clipboard_selection.pending.push(Candidate {
+                    entry: SourceEntry { token, marker, seat: seat_id, source, data: send_data },
+                    _sync: sync,
+                });
             },
             Selection::Primary => {
                 let manager = self
@@ -1036,47 +1206,72 @@ impl WinitState {
                 let device = seat.primary_selection_device().ok_or(SelectionError::NotSupported)?;
                 let source = manager.create_selection_source(queue_handle, mime_types);
                 source.set_selection(device, serial);
-                self.data_transfer_state.primary_selection.pending =
-                    Some(SourceEntry { token, marker, seat: seat_id, source, data: send_data });
+                let sync = connection.display().sync(queue_handle, sync_data);
+                self.data_transfer_state.primary_selection.pending.push(Candidate {
+                    entry: SourceEntry { token, marker, seat: seat_id, source, data: send_data },
+                    _sync: sync,
+                });
             },
         }
 
         Ok(token)
     }
 
+    /// Decide a candidate when its sync callback completes.
+    fn settle_selection(&mut self, selection: Selection, token: SelectionToken) {
+        match selection {
+            Selection::Clipboard => self.data_transfer_state.clipboard_selection.settle(token),
+            Selection::Primary => self.data_transfer_state.primary_selection.settle(token),
+        }
+    }
+
     /// Disown `selection` only when this process owns it.
     ///
-    /// Returns whether a selection was released. Disowning a selection another
-    /// client owns is a no-op, as in GNU `pgtkselect.c:1702-1704`.
-    pub(crate) fn clear_selection(&mut self, selection: Selection) -> Result<bool, SelectionError> {
+    /// Releasing our sources never needs an input serial: destroying the
+    /// source releases the selection on the compositor's side too. Clearing
+    /// the compositor's current selection for CLIPBOARD additionally needs
+    /// the focused seat's serial, so an unfocused disown reports
+    /// [`SelectionRelease::ReleasedWhileUnfocused`] after the local release.
+    /// Disowning a selection another client owns is a no-op, as in GNU
+    /// `pgtkselect.c:1702-1704`.
+    pub(crate) fn clear_selection(
+        &mut self,
+        selection: Selection,
+    ) -> Result<SelectionRelease, SelectionError> {
         let owned = match selection {
             Selection::Clipboard => !self.data_transfer_state.clipboard_selection.is_empty(),
             Selection::Primary => !self.data_transfer_state.primary_selection.is_empty(),
         };
         if !owned {
-            return Ok(false);
+            return Ok(SelectionRelease::NotOwned);
         }
 
-        let (seat_id, serial) = self
+        let focused = self
             .focused_seat_entry()
-            .and_then(|(seat_id, seat)| seat.latest_serial().map(|serial| (seat_id, serial)))
-            .ok_or(SelectionError::NoFocus)?;
+            .and_then(|(seat_id, seat)| seat.latest_serial().map(|serial| (seat_id, serial)));
 
         match selection {
             Selection::Clipboard => {
+                self.data_transfer_state.clipboard_selection.clear();
+                let Some((seat_id, serial)) = focused else {
+                    return Ok(SelectionRelease::ReleasedWhileUnfocused);
+                };
                 if let Some(device) = self.seats.get(&seat_id).and_then(|seat| seat.data_device()) {
                     device.unset_selection(serial);
                 }
-                self.data_transfer_state.clipboard_selection.clear();
+                Ok(SelectionRelease::Released)
             },
             Selection::Primary => {
                 // The primary protocol has no portable "set NULL"; destroying
                 // the source releases the selection.
                 self.data_transfer_state.primary_selection.clear();
+                Ok(if focused.is_some() {
+                    SelectionRelease::Released
+                } else {
+                    SelectionRelease::ReleasedWhileUnfocused
+                })
             },
         }
-
-        Ok(true)
     }
 
     pub(crate) fn clipboard(&self) -> Result<Option<DataTransferId>, TransferError> {
@@ -1089,10 +1284,11 @@ impl WinitState {
 
     pub(crate) fn set_clipboard(
         &mut self,
+        connection: &Connection,
         queue_handle: &QueueHandle<Self>,
         send_data: Box<dyn DataTransferSend>,
     ) -> Result<(), TransferError> {
-        self.set_selection(Selection::Clipboard, queue_handle, send_data)
+        self.set_selection(connection, Selection::Clipboard, queue_handle, send_data)
             .map(|_| ())
             .map_err(selection_transfer_error)
     }
@@ -1111,10 +1307,11 @@ impl WinitState {
 
     pub(crate) fn set_primary_selection(
         &mut self,
+        connection: &Connection,
         queue_handle: &QueueHandle<Self>,
         send_data: Box<dyn DataTransferSend>,
     ) -> Result<(), TransferError> {
-        self.set_selection(Selection::Primary, queue_handle, send_data)
+        self.set_selection(connection, Selection::Primary, queue_handle, send_data)
             .map(|_| ())
             .map_err(selection_transfer_error)
     }
@@ -1676,20 +1873,74 @@ mod selection_slot_tests {
     use std::os::unix::net::UnixStream;
 
     use sctk::reexports::client::backend::ObjectId;
-    use wayland_client::{Connection, Proxy};
+    use wayland_client::protocol::wl_callback::WlCallback;
+    use wayland_client::protocol::wl_registry::WlRegistry;
+    use wayland_client::protocol::wl_seat::WlSeat;
+    use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
     use winit_core::data_transfer::DataTransferSendBuilder;
 
-    use super::{SelectionSlot, SourceEntry, marker_mime};
-    use crate::SelectionToken;
+    use super::{Candidate, SelectionSlot, SelectionSyncData, SourceEntry, marker_mime};
+    use crate::{Selection, SelectionToken};
 
-    fn seat_id() -> ObjectId {
-        let (client, _server) = UnixStream::pair().expect("socketpair");
-        let connection = Connection::from_socket(client).expect("connection");
-        connection.display().id()
+    struct Fixture {
+        connection: Connection,
+        _queue: EventQueue<Fixture>,
+        handle: QueueHandle<Fixture>,
+        registry: WlRegistry,
     }
 
-    fn entry(token: u64, seat: &ObjectId) -> SourceEntry<SelectionToken> {
-        let token = SelectionToken(token);
+    impl Dispatch<WlRegistry, ()> for Fixture {
+        fn event(
+            _: &mut Self,
+            _: &WlRegistry,
+            _: wayland_client::protocol::wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    delegate_noop!(Fixture: ignore WlSeat);
+
+    impl Dispatch<WlCallback, SelectionSyncData> for Fixture {
+        fn event(
+            _: &mut Self,
+            _: &WlCallback,
+            _: <WlCallback as Proxy>::Event,
+            _: &SelectionSyncData,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let (client, _server) = UnixStream::pair().expect("socketpair");
+            let connection = Connection::from_socket(client).expect("connection");
+            let queue = connection.new_event_queue::<Fixture>();
+            let handle = queue.handle();
+            let registry = connection.display().get_registry(&handle, ());
+            Self { connection, _queue: queue, handle, registry }
+        }
+
+        fn seat(&self, global: u32) -> ObjectId {
+            self.registry.bind::<WlSeat, _, _>(global, 1, &self.handle, ()).id()
+        }
+
+        fn sync(&self, token: SelectionToken) -> WlCallback {
+            self.connection
+                .display()
+                .sync(&self.handle, SelectionSyncData { selection: Selection::Clipboard, token })
+        }
+
+        fn candidate(&self, token: SelectionToken, seat: &ObjectId) -> Candidate<SelectionToken> {
+            Candidate { entry: entry(token, seat), _sync: self.sync(token) }
+        }
+    }
+
+    fn entry(token: SelectionToken, seat: &ObjectId) -> SourceEntry<SelectionToken> {
         SourceEntry {
             token,
             marker: marker_mime(token),
@@ -1703,62 +1954,134 @@ mod selection_slot_tests {
         tokens.iter().map(|token| marker_mime(SelectionToken(*token))).collect()
     }
 
-    #[test]
-    fn confirmed_candidate_promotes_and_replaces_the_previous_owner() {
-        let seat = seat_id();
-        let mut slot = SelectionSlot::default();
-        slot.current = Some(entry(1, &seat));
-        slot.pending = Some(entry(2, &seat));
+    fn pending_tokens(slot: &SelectionSlot<SelectionToken>) -> Vec<u64> {
+        slot.pending.iter().map(|candidate| candidate.entry.token.0).collect()
+    }
 
-        slot.reconcile(Some(&echo(&[2])));
-
-        assert_eq!(slot.current.as_ref().map(|entry| entry.token.0), Some(2));
-        assert!(slot.pending.is_none());
+    fn current_token(slot: &SelectionSlot<SelectionToken>) -> Option<u64> {
+        slot.current.as_ref().map(|entry| entry.token.0)
     }
 
     #[test]
-    fn echo_for_the_previous_owner_never_destroys_the_candidate() {
-        let seat = seat_id();
+    fn confirmed_candidate_promotes_and_retires_older_candidates() {
+        let fixture = Fixture::new();
+        let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.current = Some(entry(1, &seat));
-        slot.pending = Some(entry(2, &seat));
+        slot.current = Some(entry(SelectionToken(1), &seat));
+        slot.pending.push(fixture.candidate(SelectionToken(2), &seat));
+        slot.pending.push(fixture.candidate(SelectionToken(3), &seat));
 
-        // The compositor still services source 1. Source 2 is unconfirmed,
-        // not disproven: destroy-before-accept would lose a store the
-        // compositor may apply after this echo.
-        slot.reconcile(Some(&echo(&[1])));
+        slot.reconcile(&seat, Some(&echo(&[3])));
 
-        assert_eq!(slot.current.as_ref().map(|entry| entry.token.0), Some(1));
-        assert_eq!(slot.pending.as_ref().map(|entry| entry.token.0), Some(2));
+        assert_eq!(current_token(&slot), Some(3));
+        assert!(pending_tokens(&slot).is_empty());
+    }
+
+    #[test]
+    fn rejected_candidate_settles_back_to_the_accepted_source() {
+        let fixture = Fixture::new();
+        let seat = fixture.seat(2);
+        let mut slot = SelectionSlot::default();
+        slot.current = Some(entry(SelectionToken(1), &seat));
+        slot.pending.push(fixture.candidate(SelectionToken(2), &seat));
+
+        // No echo named source 2 and source 1 is still live: the compositor
+        // silently ignored the store.
+        slot.settle(SelectionToken(2));
+
+        assert_eq!(current_token(&slot), Some(1));
+        assert!(pending_tokens(&slot).is_empty());
+    }
+
+    #[test]
+    fn unresolved_candidate_stays_optimistic_after_its_sync() {
+        let fixture = Fixture::new();
+        let seat = fixture.seat(2);
+        let mut slot = SelectionSlot::default();
+        slot.pending.push(fixture.candidate(SelectionToken(1), &seat));
+
+        // Nothing to compare against yet: no echo and no cancellation.
+        slot.settle(SelectionToken(1));
+
+        assert_eq!(pending_tokens(&slot), vec![1]);
+    }
+
+    #[test]
+    fn a_newer_store_never_drops_an_unresolved_older_candidate() {
+        let fixture = Fixture::new();
+        let seat = fixture.seat(2);
+        let mut slot = SelectionSlot::default();
+        slot.current = Some(entry(SelectionToken(1), &seat));
+        slot.pending.push(fixture.candidate(SelectionToken(2), &seat));
+        slot.pending.push(fixture.candidate(SelectionToken(3), &seat));
+
+        // Source 2's sync fires first and is rejected; the newer source 3 is
+        // still unresolved and must survive.
+        slot.settle(SelectionToken(2));
+
+        assert_eq!(current_token(&slot), Some(1));
+        assert_eq!(pending_tokens(&slot), vec![3]);
     }
 
     #[test]
     fn echo_without_our_marker_never_clears_ownership() {
-        let seat = seat_id();
+        let fixture = Fixture::new();
+        let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.current = Some(entry(1, &seat));
+        slot.current = Some(entry(SelectionToken(1), &seat));
 
         // An incoming offer is not a liveness signal for our own source;
         // only its `cancelled` event proves a foreign takeover.
-        slot.reconcile(Some(&["text/plain".to_owned()]));
-        slot.reconcile(None);
+        slot.reconcile(&seat, Some(&["text/plain".to_owned()]));
+        slot.reconcile(&seat, None);
 
-        assert_eq!(slot.current.as_ref().map(|entry| entry.token.0), Some(1));
+        assert_eq!(current_token(&slot), Some(1));
     }
 
     #[test]
     fn source_cancelled_clears_only_the_matching_entry() {
-        let seat = seat_id();
+        let fixture = Fixture::new();
+        let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.current = Some(entry(1, &seat));
-        slot.pending = Some(entry(2, &seat));
+        slot.current = Some(entry(SelectionToken(1), &seat));
+        slot.pending.push(fixture.candidate(SelectionToken(2), &seat));
 
         assert!(slot.cancel(|source| *source == SelectionToken(2)));
-        assert_eq!(slot.current.as_ref().map(|entry| entry.token.0), Some(1));
-        assert!(slot.pending.is_none());
+        assert_eq!(current_token(&slot), Some(1));
+        assert!(pending_tokens(&slot).is_empty());
 
         assert!(slot.cancel(|source| *source == SelectionToken(1)));
         assert!(slot.is_empty());
         assert!(!slot.cancel(|source| *source == SelectionToken(1)));
+    }
+
+    #[test]
+    fn seat_removal_clears_only_that_seats_sources() {
+        let fixture = Fixture::new();
+        let seat_a = fixture.seat(2);
+        let seat_b = fixture.seat(3);
+        let mut slot = SelectionSlot::default();
+        slot.current = Some(entry(SelectionToken(1), &seat_a));
+        slot.pending.push(fixture.candidate(SelectionToken(2), &seat_b));
+
+        slot.clear_seat(&seat_b);
+        assert_eq!(current_token(&slot), Some(1));
+        assert!(pending_tokens(&slot).is_empty());
+
+        slot.clear_seat(&seat_a);
+        assert!(slot.is_empty());
+    }
+
+    #[test]
+    fn ownership_token_is_scoped_to_the_focused_seat() {
+        let fixture = Fixture::new();
+        let seat_a = fixture.seat(2);
+        let seat_b = fixture.seat(3);
+        let mut slot = SelectionSlot::default();
+        slot.current = Some(entry(SelectionToken(1), &seat_a));
+
+        assert_eq!(slot.token_for_seat(&seat_a), Some(SelectionToken(1)));
+        assert_eq!(slot.token_for_seat(&seat_b), None);
+        assert_eq!(slot.token(), Some(SelectionToken(1)));
     }
 }

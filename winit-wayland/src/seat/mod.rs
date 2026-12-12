@@ -324,12 +324,28 @@ impl SeatHandler for WinitState {
         _queue_handle: &QueueHandle<Self>,
         seat: WlSeat,
     ) {
-        if let Some(mut seat_state) = self.seats.remove(&seat.id())
+        let seat_id = seat.id();
+        // Both selection devices vanish with the seat, so their transfer
+        // sessions and any outgoing sources stored on this seat must not
+        // outlive it.
+        let data_device_id = self
+            .seats
+            .get(&seat_id)
+            .and_then(|state| state.data_device())
+            .map(|device| device.inner().id());
+        let primary_device_id = self
+            .seats
+            .get(&seat_id)
+            .and_then(|state| state.primary_selection_device())
+            .map(|device| device.inner().id());
+        self.data_transfer_state.remove_seat(&seat_id, data_device_id, primary_device_id);
+
+        if let Some(mut seat_state) = self.seats.remove(&seat_id)
             && let Some(text_input) = seat_state.text_input.take()
         {
             text_input.destroy();
         }
-        self.on_keyboard_destroy(&seat.id());
+        self.on_keyboard_destroy(&seat_id);
     }
 }
 

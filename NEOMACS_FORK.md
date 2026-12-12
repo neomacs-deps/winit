@@ -23,10 +23,16 @@ Neomacs pins an exact revision. The old beta.3 pin is preserved by
   `selection_ownership`, `selection_offer`, `set_selection` and
   `clear_selection`. Ownership follows this process's outgoing source and is
   cleared by that source's `cancelled` event, never inferred from an incoming
-  offer or its MIME list. A store keeps the previously accepted source until
-  the compositor echoes the candidate's private marker MIME, so a rejected
-  store cannot destroy the accepted selection. Snapshots dispatch only events
-  Winit already received; no query performs a compositor round trip.
+  offer or its MIME list. Every store is followed by a `wl_display.sync`
+  callback: when it fires the compositor has either echoed the candidate's
+  private marker MIME or silently ignored the store, so a rejected candidate
+  is destroyed and the previous accepted source stays the owner. A newer store
+  never destroys an unresolved older candidate. Releasing our sources needs no
+  input serial; clearing the compositor's CLIPBOARD selection additionally
+  uses the focused seat's serial when there is one
+  (`SelectionRelease::ReleasedWhileUnfocused` otherwise). Snapshots dispatch
+  only events Winit already received; no query performs a compositor round
+  trip.
   `SelectionOffer` exposes `mime_types`, `seat()` as a `SeatKey` (the
   `wl_registry` global name, stable across independently bound `wl_seat`
   proxies) and `start_receive(mime, fd)`, which marshals under the proxy lock

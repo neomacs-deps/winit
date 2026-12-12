@@ -113,11 +113,12 @@ pub struct SelectionToken(u64);
 pub enum SelectionOwnership {
     /// This process's source is the selection.
     ///
-    /// A store whose source the compositor has not echoed yet is reported as
-    /// owned until the echo shows whether the compositor accepted it. That is
-    /// the optimistic local value GNU serves immediately after
-    /// `gui-set-selection`; a rejection moves ownership back to the previous
-    /// token.
+    /// A store is reported as owned from the moment it is queued, which is the
+    /// optimistic local value GNU serves immediately after
+    /// `gui-set-selection`. A `wl_display.sync` queued with the store settles
+    /// it: if the compositor never echoed the candidate's marker while the
+    /// previous source is still live, the store was silently rejected and
+    /// ownership returns to that previous source.
     Owned(SelectionToken),
     /// Another client owns the selection.
     Foreign,
@@ -125,6 +126,23 @@ pub enum SelectionOwnership {
     None,
     /// No focused seat observes the selection, so ownership is unknown.
     Unobservable,
+}
+
+/// Outcome of [`ActiveEventLoopExtWayland::clear_selection`].
+///
+/// Releasing our sources needs no input serial, so a disown while no seat has
+/// focus still releases them. Clearing the compositor's selection is a
+/// separate step that does need the focused seat's serial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionRelease {
+    /// This process did not own the selection; nothing changed.
+    NotOwned,
+    /// The sources were released and the compositor's selection was cleared.
+    Released,
+    /// The sources were released, but no focused seat had a serial, so the
+    /// compositor still services the (now destroyed) selection until another
+    /// client sets one.
+    ReleasedWhileUnfocused,
 }
 
 /// Failure of a selection mutation.
@@ -320,9 +338,11 @@ pub trait ActiveEventLoopExtWayland {
 
     /// Disown `selection`, but only when this process owns it.
     ///
-    /// Returns whether a selection was released. Disowning a selection another
-    /// client owns is a no-op, as in GNU `pgtkselect.c:1702-1704`.
-    fn clear_selection(&self, selection: Selection) -> Result<bool, SelectionError>;
+    /// Releasing our sources happens regardless of focus; clearing the
+    /// compositor's selection uses the focused seat's serial when there is
+    /// one. Disowning a selection another client owns is a no-op, as in GNU
+    /// `pgtkselect.c:1702-1704`.
+    fn clear_selection(&self, selection: Selection) -> Result<SelectionRelease, SelectionError>;
 }
 
 impl ActiveEventLoopExtWayland for dyn CoreActiveEventLoop + '_ {
@@ -356,7 +376,7 @@ impl ActiveEventLoopExtWayland for dyn CoreActiveEventLoop + '_ {
             .set_selection(selection, send_data)
     }
 
-    fn clear_selection(&self, selection: Selection) -> Result<bool, SelectionError> {
+    fn clear_selection(&self, selection: Selection) -> Result<SelectionRelease, SelectionError> {
         self.cast_ref::<ActiveEventLoop>()
             .ok_or(SelectionError::NotSupported)?
             .clear_selection(selection)
