@@ -15,8 +15,13 @@ Neomacs pins an exact revision. The old beta.3 pin is preserved by
   upstream `abae6d20` for enter/leave/drop state. The fork retains protocol
   handling for the drop source and timestamp, errors, completion and flushing.
 - Wayland's upstream data-transfer API uses distinct drag and clipboard
-  sessions. The fork retains the focused-seat raw clipboard snapshot and its
-  keyboard-only seat support for the Neomacs clipboard worker.
+  sessions. The fork keeps one data device per seat, including keyboard-only
+  seats. `ClipboardOffer` no longer hands out the `wl_data_offer`. Callers
+  read `mime_types`, the seat id, and `receive(mime, bound)`. The receive is
+  marshaled under the proxy lock, so a retired offer is
+  `ClipboardReceiveError::Retired` and not an empty buffer. The bytes are the
+  wire bytes: newlines are not rewritten. The bound is a max size plus idle
+  and total deadlines.
 
 ## Other retained behavior
 
