@@ -880,14 +880,26 @@ impl ActiveEventLoop {
         //
         // This is a display sync on Winit's own queue. It does not re-enter
         // the application handler: dispatch only runs the `WinitState`
-        // protocol handlers, which publish any window events for the next
-        // loop iteration. The dispatcher is not borrowed here because
+        // protocol handlers. The dispatcher is not borrowed here because
         // application callbacks run after calloop dispatch has returned.
-        {
+        //
+        // A dispatch performed here runs outside the WaylandSource callback,
+        // so it does not mark `dispatched_events`. If it queued events, wake
+        // the loop once; otherwise the next `loop_dispatch` would block and
+        // delay them until an unrelated event arrives.
+        let queued = {
             let mut source = self.wayland_dispatcher.as_source_mut();
             let event_queue = source.queue();
             let mut state = self.state.borrow_mut();
+            let was_empty =
+                state.events_sink.is_empty() && state.window_compositor_updates.is_empty();
             let _ = event_queue.roundtrip(&mut state);
+            was_empty
+                && (!state.events_sink.is_empty()
+                    || !state.window_compositor_updates.is_empty())
+        };
+        if queued {
+            self.event_loop_awakener.ping();
         }
         let state = self.state.borrow();
         let windows = state.windows.borrow();
