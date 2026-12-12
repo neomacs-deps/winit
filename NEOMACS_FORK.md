@@ -15,15 +15,20 @@ Neomacs pins an exact revision. The old beta.3 pin is preserved by
   upstream `abae6d20` for enter/leave/drop state. The fork retains protocol
   handling for the drop source and timestamp, errors, completion and flushing.
 - Wayland's upstream data-transfer API uses distinct drag and clipboard
-  sessions. The fork keeps one data device per seat, including keyboard-only
-  seats. `ClipboardOffer` no longer hands out the `wl_data_offer`. Callers
-  read `mime_types`, `seat()` as a `SeatKey` (the `wl_registry` global name,
-  stable across independently bound `wl_seat` proxies), and initiate transfers
-  with non-blocking `start_receive(mime, fd)`. The request is marshaled under
-  the proxy lock and flushed on Winit's connection without blocking on the
-  selection owner, so a retired offer is `ClipboardReceiveError::Retired` and
-  not an empty selection while the caller drives pipe reading in its own poll
-  loop.
+  sessions. Winit owns the only `wl_data_device` per seat, including
+  keyboard-only seats; applications read and write CLIPBOARD through Winit and
+  do not bind a second device. `set_clipboard` and `clear_clipboard` own
+  selection stores and disowns, and serve `wl_data_source.send` from Winit's
+  non-blocking calloop writer. `ClipboardOffer` no longer hands out the
+  `wl_data_offer`. Callers read `mime_types`, `seat()` as a `SeatKey` (the
+  `wl_registry` global name, stable across independently bound `wl_seat`
+  proxies), and initiate transfers with non-blocking `start_receive(mime, fd)`.
+  The request is marshaled under the proxy lock and flushed on Winit's
+  connection without blocking on the selection owner, so a retired offer is
+  `ClipboardReceiveError::Retired` and not an empty selection while the caller
+  drives pipe reading in its own poll loop. `clipboard_offer()` dispatches
+  Winit's queue before it snapshots the selection, so an offer the compositor
+  has already sent is never reported as missing.
 
 ## Other retained behavior
 

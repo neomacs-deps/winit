@@ -401,6 +401,16 @@ pub trait ActiveEventLoop: Any + fmt::Debug {
         Err(DATA_TRANSFER_NOT_SUPPORTED)
     }
 
+    /// Clear the clipboard, releasing this process's selection ownership.
+    ///
+    /// Where the platform exposes selection ownership, the compositor is told
+    /// that no client owns the selection. This is the disown counterpart of
+    /// [`Self::set_clipboard`]; it is not the same as setting an empty
+    /// selection.
+    fn clear_clipboard(&self) -> Result<(), TransferError> {
+        Err(DATA_TRANSFER_NOT_SUPPORTED)
+    }
+
     /// Access the primary selection platform extension, where available.
     ///
     /// ## Platform-specific

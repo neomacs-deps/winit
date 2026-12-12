@@ -842,6 +842,10 @@ impl RootActiveEventLoop for ActiveEventLoop {
         self.state.borrow_mut().set_clipboard(&self.queue_handle, send_data)
     }
 
+    fn clear_clipboard(&self) -> Result<(), TransferError> {
+        self.state.borrow_mut().clear_clipboard()
+    }
+
     fn primary_selection_ext(&self) -> Option<&dyn PrimarySelectionExt> {
         self.state
             .borrow()
@@ -866,6 +870,25 @@ impl PrimarySelectionExt for ActiveEventLoop {
 
 impl ActiveEventLoop {
     pub(crate) fn clipboard_offer(&self) -> Option<ClipboardOffer> {
+        // Dispatch every event the compositor has already sent before taking
+        // the snapshot. A `wl_data_device.selection` that reached the socket
+        // but has not been dispatched is invisible to `WinitState`, and a
+        // caller that reads the stale (possibly retired) offer would lose the
+        // new selection. `EventQueue::roundtrip` dispatches this queue before
+        // it returns, so the snapshot describes the selection the compositor
+        // services now.
+        //
+        // This is a display sync on Winit's own queue. It does not re-enter
+        // the application handler: dispatch only runs the `WinitState`
+        // protocol handlers, which publish any window events for the next
+        // loop iteration. The dispatcher is not borrowed here because
+        // application callbacks run after calloop dispatch has returned.
+        {
+            let mut source = self.wayland_dispatcher.as_source_mut();
+            let event_queue = source.queue();
+            let mut state = self.state.borrow_mut();
+            let _ = event_queue.roundtrip(&mut state);
+        }
         let state = self.state.borrow();
         let windows = state.windows.borrow();
         let (_, seat) = state

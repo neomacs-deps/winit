@@ -806,6 +806,31 @@ impl WinitState {
         Ok(())
     }
 
+    /// Disown the clipboard: destroy this process's source and tell the
+    /// compositor that the selection has no owner.
+    ///
+    /// Setting an empty selection is a different operation; this mirrors
+    /// `wl_data_device.set_selection(None, serial)`.
+    pub(crate) fn clear_clipboard(&mut self) -> Result<(), TransferError> {
+        self.data_device_manager_state.as_ref().ok_or(NotSupportedError::new(
+            "Tried to clear the clipboard, but data device not enabled",
+        ))?;
+
+        let (data_device, serial) = self
+            .seats
+            .values()
+            .find_map(|seat| Some((seat.data_device()?, seat.latest_serial()?)))
+            .ok_or(NotSupportedError::new(
+                "Tried to clear the clipboard, but no seat has received input",
+            ))?;
+
+        data_device.unset_selection(serial);
+        // Dropping the source destroys it, so no `cancelled` event is owed.
+        self.data_transfer_state.send_clipboard = None;
+
+        Ok(())
+    }
+
     pub(crate) fn primary_selection(&self) -> Result<Option<DataTransferId>, TransferError> {
         self.primary_selection_manager_state.as_ref().ok_or(NotSupportedError::new(
             "Tried to read the primary selection, but it is not supported",
