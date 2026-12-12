@@ -23,8 +23,8 @@ use sctk::seat::pointer::{PointerData, PointerEvent, PointerEventKind, PointerHa
 
 use dpi::{LogicalPosition, PhysicalPosition};
 use winit_core::event::{
-    ButtonSource, ElementState, EventTimestamp, MouseButton, MouseScrollDelta, PointerKind, PointerSource,
-    ScrollSource, TouchPhase, WindowEvent,
+    ButtonSource, ElementState, EventTimestamp, MouseButton, MouseScrollDelta, PointerKind,
+    PointerSource, ScrollSource, TouchPhase, WindowEvent,
 };
 
 use crate::WindowId;

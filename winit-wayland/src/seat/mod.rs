@@ -173,11 +173,6 @@ impl SeatHandler for WinitState {
                     )
                     .expect("failed to create pointer with present capability.");
 
-                seat_state.primary_selection_device = self
-                    .primary_selection_manager_state
-                    .as_ref()
-                    .map(|manager| manager.get_selection_device(queue_handle, &seat));
-
                 seat_state.relative_pointer = self.relative_pointer.as_ref().map(|manager| {
                     manager.get_relative_pointer(
                         themed_pointer.pointer(),
@@ -212,15 +207,23 @@ impl SeatHandler for WinitState {
             _ => (),
         }
 
-        // A keyboard-only seat still needs a data device for selections.
-        // Keep the device with the seat when pointer capability is removed.
-        if seat_state.data_device.is_none()
-            && matches!(capability, SeatCapability::Keyboard | SeatCapability::Pointer)
-        {
-            seat_state.data_device = self
-                .data_device_manager_state
-                .as_ref()
-                .map(|manager| manager.get_data_device(queue_handle, &seat));
+        // A keyboard-only seat still needs both selection devices. Capabilities
+        // can arrive in any order, and the primary protocol is independent of
+        // pointer capability, so create each device once, on the first
+        // capability event, and keep it when a capability is removed.
+        if matches!(capability, SeatCapability::Keyboard | SeatCapability::Pointer) {
+            if seat_state.data_device.is_none() {
+                seat_state.data_device = self
+                    .data_device_manager_state
+                    .as_ref()
+                    .map(|manager| manager.get_data_device(queue_handle, &seat));
+            }
+            if seat_state.primary_selection_device.is_none() {
+                seat_state.primary_selection_device = self
+                    .primary_selection_manager_state
+                    .as_ref()
+                    .map(|manager| manager.get_selection_device(queue_handle, &seat));
+            }
         }
 
         if let Some(text_input_state) =
@@ -280,8 +283,6 @@ impl SeatHandler for WinitState {
                 if let Some(pointer_gesture_hold) = seat_state.pointer_gesture_hold.take() {
                     pointer_gesture_hold.destroy();
                 }
-
-                seat_state.primary_selection_device = None;
 
                 if let Some(pointer) = seat_state.pointer.take() {
                     let pointer_data = pointer.pointer().winit_data();
