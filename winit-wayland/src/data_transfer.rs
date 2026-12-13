@@ -991,6 +991,33 @@ impl<S> SelectionSlot<S> {
     }
 }
 
+/// Reconcile `selection`'s slot against an echoed offer on `seat` and latch
+/// `SeatEchoBehavior::Echoes` on a marker match without eagerly draining the
+/// sibling selection's `Unknown` queue (R9-1).
+///
+/// On keyboard focus return, the compositor sends CLIPBOARD and PRIMARY offers
+/// back to back; draining the sibling slot on the first offer's latch would
+/// destroy the sibling's live source before its own echo is dispatched. Any
+/// un-echoed sibling queue is settled in order by the focus-enter sync or by
+/// `push_undecided`.
+fn reconcile_selection_slots<C, P>(
+    clipboard: &mut SelectionSlot<C>,
+    primary: &mut SelectionSlot<P>,
+    selection: Selection,
+    seat: &ObjectId,
+    mimes: Option<&[String]>,
+    echo_behavior: &mut crate::seat::SeatEchoBehavior,
+) -> bool {
+    let matched = match selection {
+        Selection::Clipboard => clipboard.reconcile(seat, mimes),
+        Selection::Primary => primary.reconcile(seat, mimes),
+    };
+    if matched {
+        *echo_behavior = crate::seat::SeatEchoBehavior::Echoes;
+    }
+    matched
+}
+
 /// Clear the sources of one seat, returning the seat that was cleared.
 ///
 /// A disown targets the focused seat, or the seat of the newest source when it
@@ -1522,26 +1549,21 @@ impl WinitState {
         seat: &ObjectId,
         mimes: Option<&[String]>,
     ) {
-        let matched = match selection {
-            Selection::Clipboard => {
-                self.data_transfer_state.clipboard_selection.reconcile(seat, mimes)
-            },
-            Selection::Primary => self.data_transfer_state.primary_selection.reconcile(seat, mimes),
-        };
+        let mut echo_behavior = self
+            .seats
+            .get(seat)
+            .map(|seat_state| seat_state.echo_behavior())
+            .unwrap_or(crate::seat::SeatEchoBehavior::Unknown);
+        let matched = reconcile_selection_slots(
+            &mut self.data_transfer_state.clipboard_selection,
+            &mut self.data_transfer_state.primary_selection,
+            selection,
+            seat,
+            mimes,
+            &mut echo_behavior,
+        );
         if matched && let Some(seat_state) = self.seats.get(seat) {
-            let was_unknown = seat_state.echo_behavior() == crate::seat::SeatEchoBehavior::Unknown;
             seat_state.mark_echoes();
-            if was_unknown {
-                // The seat just latched to `Echoes`: settle any remaining
-                // `Unknown` undecided queue on both slots explicitly rather
-                // than letting a later `Echoes` push discard it silently (N-a).
-                self.data_transfer_state
-                    .clipboard_selection
-                    .settle_undecided_on_seat(seat, crate::seat::SeatEchoBehavior::Echoes);
-                self.data_transfer_state
-                    .primary_selection
-                    .settle_undecided_on_seat(seat, crate::seat::SeatEchoBehavior::Echoes);
-            }
         }
     }
 
@@ -2921,5 +2943,71 @@ mod selection_slot_tests {
         slot.settle(SelectionToken(3), 8, Echoes);
         assert_eq!(undecided_sources_for(&slot, &seat), vec![3]);
         assert_eq!(slot.token_for_seat(&seat), Some(SelectionToken(3)));
+    }
+
+    /// On keyboard focus return, CLIPBOARD and PRIMARY offers arrive back to
+    /// back. Latching `Echoes` on the CLIPBOARD offer must not eagerly drain
+    /// PRIMARY's `Unknown` queue before PRIMARY's own echo is dispatched;
+    /// un-echoed sibling entries are settled by the focus-enter sync (R9-1).
+    #[test]
+    fn latch_on_one_selection_does_not_drain_sibling_before_sibling_echo() {
+        use crate::seat::SeatEchoBehavior::{Echoes, Unknown};
+        let fixture = Fixture::new();
+        let seat = fixture.seat(2);
+        let mut echo_behavior = Unknown;
+
+        let mut clipboard = SelectionSlot::default();
+        clipboard.value = Some(dummy_value());
+        clipboard.pending.push(fixture.candidate_with_serial(SelectionToken(1), 100, &seat));
+        clipboard.settle(SelectionToken(1), 8, echo_behavior);
+
+        let mut primary = SelectionSlot::default();
+        primary.value = Some(dummy_value());
+        primary.pending.push(fixture.candidate_with_serial(SelectionToken(2), 101, &seat));
+        primary.settle(SelectionToken(2), 8, echo_behavior);
+        assert_eq!(undecided_sources_for(&primary, &seat), vec![2]);
+
+        // Focus returns: CLIPBOARD echo arrives first and latches Echoes.
+        assert!(super::reconcile_selection_slots(
+            &mut clipboard,
+            &mut primary,
+            Selection::Clipboard,
+            &seat,
+            Some(&echo(&[1])),
+            &mut echo_behavior,
+        ));
+        assert_eq!(echo_behavior, Echoes);
+        assert_eq!(current_token_for(&clipboard, &seat), Some(1));
+        assert_eq!(
+            undecided_sources_for(&primary, &seat),
+            vec![2],
+            "CLIPBOARD latch must not destroy PRIMARY's undecided source before PRIMARY's offer",
+        );
+
+        // Next event in the same enter batch: PRIMARY's own echo promotes source 2.
+        assert!(super::reconcile_selection_slots(
+            &mut clipboard,
+            &mut primary,
+            Selection::Primary,
+            &seat,
+            Some(&echo(&[2])),
+            &mut echo_behavior,
+        ));
+        assert_eq!(current_token_for(&primary, &seat), Some(2));
+        assert!(primary.value.is_some());
+
+        // When PRIMARY was NOT echoed (empty/stale on enter), the subsequent
+        // focus-enter sync settles it cleanly now that echo_behavior == Echoes.
+        let mut un_echoed_primary = SelectionSlot::default();
+        un_echoed_primary.value = Some(dummy_value());
+        un_echoed_primary.pending.push(fixture.candidate_with_serial(
+            SelectionToken(3),
+            102,
+            &seat,
+        ));
+        un_echoed_primary.settle(SelectionToken(3), 8, Unknown);
+        un_echoed_primary.settle_undecided_on_seat(&seat, echo_behavior);
+        assert!(un_echoed_primary.is_empty());
+        assert!(un_echoed_primary.value.is_none());
     }
 }
