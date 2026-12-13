@@ -1,6 +1,5 @@
 //! Types related to data transfer (drag-and-drop and clipboard).
 
-use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, Cursor, ErrorKind, Write};
@@ -469,6 +468,8 @@ const SEND_IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// serve a newer store the compositor rejected.
 struct SourceEntry<S> {
     token: SelectionToken,
+    /// Input serial passed to `set_selection` for this source.
+    serial: u32,
     /// Private MIME the compositor echoes in the focused seat's selection
     /// offer when it accepted this source. It confirms a store without a
     /// compositor round trip.
@@ -479,10 +480,21 @@ struct SourceEntry<S> {
     mime_types: Vec<String>,
 }
 
-/// Upper bound on undecided sources retained per seat while its
+/// Upper bound on distinct-serial undecided groups retained per seat while its
 /// [`SeatEchoBehavior`](crate::seat::SeatEchoBehavior) is still
 /// [`Unknown`](crate::seat::SeatEchoBehavior::Unknown).
+///
+/// Same-serial stores collapse onto the oldest uncancelled entry in their
+/// serial group at sync `done`, so this bound is only a backstop against
+/// unbounded growth across distinct input serials on a hypothetical
+/// non-echoing compositor that never sends `cancelled`.
 const UNKNOWN_SEAT_UNDECIDED_CAP: usize = 8;
+
+/// Wayland modular serial order: true when `older` strictly precedes `newer`.
+fn serial_precedes(older: u32, newer: u32) -> bool {
+    let delta = newer.wrapping_sub(older);
+    delta != 0 && delta < (u32::MAX / 2)
+}
 
 /// One store awaiting its `wl_display.sync` callback.
 struct Candidate<S> {
@@ -504,58 +516,77 @@ struct Candidate<S> {
 /// - `Echoes`: the seat is known to echo markers, so silence occurs only after focus loss; keeping
 ///   the single latest source per seat is enforced by the variant itself.
 /// - `Unknown`: no echo has been observed on this seat yet, so silence proves neither acceptance
-///   nor rejection; an older undecided store may be the compositor's live selection while a newer
-///   same-serial store was silently ignored. Keep a bounded oldest-first list until an echo,
-///   `cancelled`, a foreign offer, or a focus-return sync settles them (R7-1).
+///   nor rejection. Entries are grouped by input `serial` in Wayland serial order (oldest serial
+///   first, newest serial last): within one serial group only the oldest uncancelled entry can be
+///   the compositor's live selection, so newer same-serial entries fold onto it at sync `done`
+///   (adopting their token when MIME types match and dropping their proxies). Distinct serials stay
+///   separate up to [`UNKNOWN_SEAT_UNDECIDED_CAP`], where the backstop evicts a middle group so
+///   neither the oldest nor the newest group is lost (R8-1).
 enum UndecidedSources<S> {
     Echoes(SourceEntry<S>),
-    Unknown(VecDeque<SourceEntry<S>>),
+    Unknown(Vec<SourceEntry<S>>),
 }
 
 impl<S> UndecidedSources<S> {
-    fn new(entry: SourceEntry<S>, echo_behavior: crate::seat::SeatEchoBehavior) -> Self {
-        match echo_behavior {
-            crate::seat::SeatEchoBehavior::Echoes => Self::Echoes(entry),
-            crate::seat::SeatEchoBehavior::Unknown => {
-                let mut queue = VecDeque::new();
-                queue.push_back(entry);
-                Self::Unknown(queue)
-            },
+    fn fold_into_unknown(entries: &mut Vec<SourceEntry<S>>, incoming: SourceEntry<S>) {
+        // Within one serial group only the oldest uncancelled entry can be the
+        // live selection: fold any newer same-serial store onto it and destroy
+        // the rejected proxy immediately.
+        if let Some(oldest) = entries.iter_mut().find(|existing| existing.serial == incoming.serial)
+        {
+            if oldest.mime_types == incoming.mime_types {
+                oldest.token = incoming.token;
+            }
+            drop(incoming);
+            return;
+        }
+        // Distinct serial: insert in Wayland modular serial order (oldest
+        // serial first, newest serial last).
+        let insert_at = entries
+            .iter()
+            .position(|existing| serial_precedes(incoming.serial, existing.serial))
+            .unwrap_or(entries.len());
+        entries.insert(insert_at, incoming);
+
+        if entries.len() > UNKNOWN_SEAT_UNDECIDED_CAP {
+            // Backstop cap reached across distinct uncancelled serials: keep
+            // the oldest (index 0) and newest (last) groups, evicting the
+            // second-oldest group.
+            let evicted = entries.remove(1);
+            tracing::warn!(
+                seat = ?evicted.seat,
+                serial = evicted.serial,
+                token = evicted.token.0,
+                cap = UNKNOWN_SEAT_UNDECIDED_CAP,
+                "unknown-echo seat exceeded distinct-serial undecided selection cap; evicting middle group"
+            );
         }
     }
 
-    fn push(&mut self, entry: SourceEntry<S>, echo_behavior: crate::seat::SeatEchoBehavior) {
-        match (self, echo_behavior) {
-            (this, crate::seat::SeatEchoBehavior::Echoes) => *this = Self::Echoes(entry),
-            (Self::Unknown(queue), crate::seat::SeatEchoBehavior::Unknown) => {
-                while queue.len() >= UNKNOWN_SEAT_UNDECIDED_CAP {
-                    queue.pop_front();
-                }
-                queue.push_back(entry);
-            },
-            (this @ Self::Echoes(_), crate::seat::SeatEchoBehavior::Unknown) => {
-                let Self::Echoes(prev) = mem::replace(this, Self::Unknown(VecDeque::new())) else {
-                    unreachable!()
-                };
-                let mut queue = VecDeque::with_capacity(2);
-                queue.push_back(prev);
-                queue.push_back(entry);
-                *this = Self::Unknown(queue);
-            },
-        }
+    fn new_unknown(entry: SourceEntry<S>) -> Self {
+        Self::Unknown(vec![entry])
+    }
+
+    fn push_unknown(self, entry: SourceEntry<S>) -> Self {
+        let mut entries = match self {
+            Self::Unknown(entries) => entries,
+            Self::Echoes(prev) => vec![prev],
+        };
+        Self::fold_into_unknown(&mut entries, entry);
+        Self::Unknown(entries)
     }
 
     fn newest(&self) -> Option<&SourceEntry<S>> {
         match self {
             Self::Echoes(entry) => Some(entry),
-            Self::Unknown(queue) => queue.back(),
+            Self::Unknown(entries) => entries.last(),
         }
     }
 
     fn any_source(&self, matches: impl Fn(&S) -> bool) -> bool {
         match self {
             Self::Echoes(entry) => matches(&entry.source),
-            Self::Unknown(queue) => queue.iter().any(|entry| matches(&entry.source)),
+            Self::Unknown(entries) => entries.iter().any(|entry| matches(&entry.source)),
         }
     }
 
@@ -569,10 +600,10 @@ impl<S> UndecidedSources<S> {
                     (false, false)
                 }
             },
-            Self::Unknown(queue) => {
-                let before = queue.len();
-                queue.retain(|entry| !matches(&entry.source));
-                (queue.len() != before, queue.is_empty())
+            Self::Unknown(entries) => {
+                let before = entries.len();
+                entries.retain(|entry| !matches(&entry.source));
+                (entries.len() != before, entries.is_empty())
             },
         }
     }
@@ -580,8 +611,8 @@ impl<S> UndecidedSources<S> {
     fn matches_marker(&self, mimes: &[String]) -> Option<usize> {
         match self {
             Self::Echoes(entry) => mimes.iter().any(|mime| mime == &entry.marker).then_some(0),
-            Self::Unknown(queue) => {
-                queue.iter().rposition(|entry| mimes.iter().any(|mime| mime == &entry.marker))
+            Self::Unknown(entries) => {
+                entries.iter().rposition(|entry| mimes.iter().any(|mime| mime == &entry.marker))
             },
         }
     }
@@ -589,14 +620,14 @@ impl<S> UndecidedSources<S> {
     fn into_vec(self) -> Vec<SourceEntry<S>> {
         match self {
             Self::Echoes(entry) => vec![entry],
-            Self::Unknown(queue) => queue.into_iter().collect(),
+            Self::Unknown(entries) => entries,
         }
     }
 
     fn tokens(&self) -> Vec<SelectionToken> {
         match self {
             Self::Echoes(entry) => vec![entry.token],
-            Self::Unknown(queue) => queue.iter().map(|entry| entry.token).collect(),
+            Self::Unknown(entries) => entries.iter().map(|entry| entry.token).collect(),
         }
     }
 }
@@ -610,19 +641,24 @@ impl<S> UndecidedSources<S> {
 /// `value`.
 /// - `current` holds at most one confirmed source per seat (newest last), so promoting a candidate
 ///   on one seat never destroys another seat's live source.
-/// - `undecided` holds post-sync ambiguous sources per seat (newest-updated seat last), with
+/// - `undecided` maps each seat (unique by construction) to its post-sync ambiguous sources, with
 ///   per-state retention encoded in [`UndecidedSources`].
 /// - `pending` holds stores whose `wl_display.sync` has not completed yet, oldest first.
 struct SelectionSlot<S> {
     value: Option<Box<dyn DataTransferSend>>,
     current: Vec<SourceEntry<S>>,
-    undecided: Vec<(ObjectId, UndecidedSources<S>)>,
+    undecided: HashMap<ObjectId, UndecidedSources<S>>,
     pending: Vec<Candidate<S>>,
 }
 
 impl<S> Default for SelectionSlot<S> {
     fn default() -> Self {
-        Self { value: None, current: Vec::new(), undecided: Vec::new(), pending: Vec::new() }
+        Self {
+            value: None,
+            current: Vec::new(),
+            undecided: HashMap::default(),
+            pending: Vec::new(),
+        }
     }
 }
 
@@ -634,11 +670,7 @@ impl<S> std::fmt::Debug for SelectionSlot<S> {
             .field("current", &self.current.iter().map(|entry| entry.token).collect::<Vec<_>>())
             .field(
                 "undecided",
-                &self
-                    .undecided
-                    .iter()
-                    .flat_map(|(_, sources)| sources.tokens())
-                    .collect::<Vec<_>>(),
+                &self.undecided.values().flat_map(UndecidedSources::tokens).collect::<Vec<_>>(),
             )
             .field(
                 "pending",
@@ -655,7 +687,11 @@ impl<S> SelectionSlot<S> {
             .last()
             .map(|candidate| candidate.entry.token)
             .or_else(|| {
-                self.undecided.last().and_then(|(_, sources)| sources.newest()).map(|e| e.token)
+                self.undecided
+                    .values()
+                    .filter_map(UndecidedSources::newest)
+                    .max_by_key(|entry| entry.token.0)
+                    .map(|entry| entry.token)
             })
             .or_else(|| self.current.last().map(|entry| entry.token))
     }
@@ -671,12 +707,7 @@ impl<S> SelectionSlot<S> {
             .find(|candidate| &candidate.entry.seat == seat)
             .map(|candidate| candidate.entry.token)
             .or_else(|| {
-                self.undecided
-                    .iter()
-                    .rev()
-                    .find(|(entry_seat, _)| entry_seat == seat)
-                    .and_then(|(_, sources)| sources.newest())
-                    .map(|entry| entry.token)
+                self.undecided.get(seat).and_then(UndecidedSources::newest).map(|entry| entry.token)
             })
             .or_else(|| {
                 self.current.iter().rev().find(|entry| &entry.seat == seat).map(|entry| entry.token)
@@ -692,18 +723,26 @@ impl<S> SelectionSlot<S> {
         self.current
             .last()
             .map(|entry| entry.seat.clone())
-            .or_else(|| self.undecided.last().map(|(seat, _)| seat.clone()))
+            .or_else(|| {
+                self.undecided
+                    .iter()
+                    .filter_map(|(seat, sources)| {
+                        sources.newest().map(|entry| (entry.token.0, seat))
+                    })
+                    .max_by_key(|(token, _)| *token)
+                    .map(|(_, seat)| seat.clone())
+            })
             .or_else(|| self.pending.last().map(|candidate| candidate.entry.seat.clone()))
     }
 
     fn has_source_on(&self, seat: &ObjectId) -> bool {
         self.current.iter().any(|entry| &entry.seat == seat)
-            || self.undecided.iter().any(|(entry_seat, _)| entry_seat == seat)
+            || self.undecided.contains_key(seat)
             || self.pending.iter().any(|candidate| &candidate.entry.seat == seat)
     }
 
     fn has_undecided_on(&self, seat: &ObjectId) -> bool {
-        self.undecided.iter().any(|(entry_seat, _)| entry_seat == seat)
+        self.undecided.contains_key(seat)
     }
 
     /// The local value if `matches` names one of this slot's live sources.
@@ -712,7 +751,7 @@ impl<S> SelectionSlot<S> {
     /// serves the slot's current value.
     fn data_mut(&mut self, matches: impl Fn(&S) -> bool) -> Option<&mut dyn DataTransferSend> {
         let ours = self.pending.iter().any(|candidate| matches(&candidate.entry.source))
-            || self.undecided.iter().any(|(_, sources)| sources.any_source(&matches))
+            || self.undecided.values().any(|sources| sources.any_source(&matches))
             || self.current.iter().any(|entry| matches(&entry.source));
         if !ours {
             return None;
@@ -724,7 +763,7 @@ impl<S> SelectionSlot<S> {
         let pending = self.pending.len();
         self.pending.retain(|candidate| !matches(&candidate.entry.source));
         let mut removed_undecided = false;
-        self.undecided.retain_mut(|(_, sources)| {
+        self.undecided.retain(|_, sources| {
             let (removed, empty) = sources.cancel(&matches);
             removed_undecided |= removed;
             !empty
@@ -741,7 +780,7 @@ impl<S> SelectionSlot<S> {
     /// disown targeted it.
     fn clear_seat(&mut self, seat: &ObjectId) {
         self.pending.retain(|candidate| &candidate.entry.seat != seat);
-        self.undecided.retain(|(entry_seat, _)| entry_seat != seat);
+        self.undecided.remove(seat);
         self.current.retain(|entry| &entry.seat != seat);
         if self.is_empty() {
             self.value = None;
@@ -761,18 +800,29 @@ impl<S> SelectionSlot<S> {
         entry: SourceEntry<S>,
         echo_behavior: crate::seat::SeatEchoBehavior,
     ) {
-        if let Some(index) = self.undecided.iter().position(|(entry_seat, _)| entry_seat == &seat) {
-            let (seat, mut sources) = self.undecided.remove(index);
-            sources.push(entry, echo_behavior);
-            self.undecided.push((seat, sources));
-        } else {
-            self.undecided.push((seat, UndecidedSources::new(entry, echo_behavior)));
+        match echo_behavior {
+            crate::seat::SeatEchoBehavior::Echoes => {
+                // If this seat still had an `Unknown` queue (e.g. the seat
+                // latched to `Echoes` via the sibling selection), settle that
+                // queue explicitly under the focus-return rule before storing
+                // the single focus-lost `Echoes` entry (N-a).
+                if matches!(self.undecided.get(&seat), Some(UndecidedSources::Unknown(_))) {
+                    self.drain_undecided_on(&seat);
+                }
+                self.undecided.insert(seat, UndecidedSources::Echoes(entry));
+            },
+            crate::seat::SeatEchoBehavior::Unknown => {
+                let updated = match self.undecided.remove(&seat) {
+                    Some(existing) => existing.push_unknown(entry),
+                    None => UndecidedSources::new_unknown(entry),
+                };
+                self.undecided.insert(seat, updated);
+            },
         }
     }
 
     fn take_undecided_on(&mut self, seat: &ObjectId) -> Option<UndecidedSources<S>> {
-        let index = self.undecided.iter().position(|(entry_seat, _)| entry_seat == seat)?;
-        Some(self.undecided.remove(index).1)
+        self.undecided.remove(seat)
     }
 
     fn drain_undecided_on(&mut self, seat: &ObjectId) {
@@ -911,11 +961,8 @@ impl<S> SelectionSlot<S> {
             self.current.push(candidate.entry);
             return true;
         }
-        if let Some(matched) = self
-            .undecided
-            .iter()
-            .find(|(entry_seat, _)| entry_seat == seat)
-            .and_then(|(_, sources)| sources.matches_marker(mimes))
+        if let Some(matched) =
+            self.undecided.get(seat).and_then(|sources| sources.matches_marker(mimes))
         {
             let sources = self.take_undecided_on(seat).expect("seat just matched");
             let mut entries = sources.into_vec();
@@ -1482,7 +1529,19 @@ impl WinitState {
             Selection::Primary => self.data_transfer_state.primary_selection.reconcile(seat, mimes),
         };
         if matched && let Some(seat_state) = self.seats.get(seat) {
+            let was_unknown = seat_state.echo_behavior() == crate::seat::SeatEchoBehavior::Unknown;
             seat_state.mark_echoes();
+            if was_unknown {
+                // The seat just latched to `Echoes`: settle any remaining
+                // `Unknown` undecided queue on both slots explicitly rather
+                // than letting a later `Echoes` push discard it silently (N-a).
+                self.data_transfer_state
+                    .clipboard_selection
+                    .settle_undecided_on_seat(seat, crate::seat::SeatEchoBehavior::Echoes);
+                self.data_transfer_state
+                    .primary_selection
+                    .settle_undecided_on_seat(seat, crate::seat::SeatEchoBehavior::Echoes);
+            }
         }
     }
 
@@ -1566,6 +1625,7 @@ impl WinitState {
                 slot.pending.push(Candidate {
                     entry: SourceEntry {
                         token,
+                        serial,
                         marker,
                         seat: seat_id,
                         source,
@@ -1590,6 +1650,7 @@ impl WinitState {
                 slot.pending.push(Candidate {
                     entry: SourceEntry {
                         token,
+                        serial,
                         marker,
                         seat: seat_id,
                         source,
@@ -2371,13 +2432,35 @@ mod selection_slot_tests {
         }
 
         fn candidate(&self, token: SelectionToken, seat: &ObjectId) -> Candidate<SelectionToken> {
-            Candidate { entry: entry(token, seat), _sync: self.sync(token), focus_epoch: 7 }
+            self.candidate_with_serial(token, 100, seat)
+        }
+
+        fn candidate_with_serial(
+            &self,
+            token: SelectionToken,
+            serial: u32,
+            seat: &ObjectId,
+        ) -> Candidate<SelectionToken> {
+            Candidate {
+                entry: entry_with_serial(token, serial, seat),
+                _sync: self.sync(token),
+                focus_epoch: 7,
+            }
         }
     }
 
     fn entry(token: SelectionToken, seat: &ObjectId) -> SourceEntry<SelectionToken> {
+        entry_with_serial(token, 100, seat)
+    }
+
+    fn entry_with_serial(
+        token: SelectionToken,
+        serial: u32,
+        seat: &ObjectId,
+    ) -> SourceEntry<SelectionToken> {
         SourceEntry {
             token,
+            serial,
             marker: marker_mime(token),
             seat: seat.clone(),
             source: token,
@@ -2395,9 +2478,19 @@ mod selection_slot_tests {
 
     fn undecided_tokens(slot: &SelectionSlot<SelectionToken>) -> Vec<u64> {
         slot.undecided
-            .iter()
-            .flat_map(|(_, sources)| sources.tokens().into_iter().map(|token| token.0))
+            .values()
+            .flat_map(|sources| sources.tokens().into_iter().map(|token| token.0))
             .collect()
+    }
+
+    fn undecided_sources_for(slot: &SelectionSlot<SelectionToken>, seat: &ObjectId) -> Vec<u64> {
+        match slot.undecided.get(seat) {
+            None => Vec::new(),
+            Some(super::UndecidedSources::Echoes(entry)) => vec![entry.source.0],
+            Some(super::UndecidedSources::Unknown(entries)) => {
+                entries.iter().map(|entry| entry.source.0).collect()
+            },
+        }
     }
 
     fn current_token(slot: &SelectionSlot<SelectionToken>) -> Option<u64> {
@@ -2674,9 +2767,9 @@ mod selection_slot_tests {
     }
 
     /// Non-echoing compositor that silently REJECTS a same-serial store:
-    /// store 1 is the compositor's selection, store 2 was ignored. While the
-    /// seat's echo behavior is `Unknown`, source 1 must survive alongside 2 so
-    /// the compositor's live selection is not destroyed (R7-1).
+    /// store 1 is the compositor's selection, store 2 was ignored. Within one
+    /// serial group only the oldest uncancelled source can be live, so store 2
+    /// folds its token onto source 1 and drops its rejected proxy (R7-1, R8-1).
     #[test]
     fn non_echo_rejecting_compositor_retains_older_undecided_sources() {
         use crate::seat::SeatEchoBehavior::Unknown;
@@ -2684,36 +2777,108 @@ mod selection_slot_tests {
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
         slot.value = Some(dummy_value());
-        slot.pending.push(fixture.candidate(SelectionToken(1), &seat));
+        slot.pending.push(fixture.candidate_with_serial(SelectionToken(1), 42, &seat));
         slot.settle(SelectionToken(1), 7, Unknown);
-        slot.pending.push(fixture.candidate(SelectionToken(2), &seat));
+        slot.pending.push(fixture.candidate_with_serial(SelectionToken(2), 42, &seat));
         slot.settle(SelectionToken(2), 7, Unknown);
         assert!(pending_tokens(&slot).is_empty());
         assert_eq!(
-            undecided_tokens(&slot),
-            vec![1, 2],
-            "source 1 (the compositor's selection) must survive",
+            undecided_sources_for(&slot, &seat),
+            vec![1],
+            "same-serial group shrinks to oldest live source 1",
         );
         assert!(slot.data_mut(|source| *source == SelectionToken(1)).is_some());
-        assert!(slot.data_mut(|source| *source == SelectionToken(2)).is_some());
         assert_eq!(slot.token_for_seat(&seat), Some(SelectionToken(2)));
     }
 
+    /// Same-serial reject burst of N=9 and N=20 on a hypothetical non-echoing
+    /// compositor that silently rejects equal serials: source 1 (the
+    /// compositor's live selection) survives every rejection because the serial
+    /// group stays size 1 (R8-1).
     #[test]
-    fn unknown_seat_undecided_list_is_bounded_oldest_first_and_settles_on_decisive_events() {
+    fn unknown_seat_same_serial_reject_burst_past_cap_keeps_compositor_selection() {
+        use crate::seat::SeatEchoBehavior::Unknown;
+        for burst in [UNKNOWN_SEAT_UNDECIDED_CAP as u64, UNKNOWN_SEAT_UNDECIDED_CAP as u64 + 1, 20]
+        {
+            let fixture = Fixture::new();
+            let seat = fixture.seat(2);
+            let mut slot = SelectionSlot::default();
+            slot.value = Some(dummy_value());
+            for token in 1..=burst {
+                slot.pending.push(fixture.candidate_with_serial(SelectionToken(token), 42, &seat));
+                slot.settle(SelectionToken(token), 7, Unknown);
+            }
+            assert_eq!(
+                undecided_sources_for(&slot, &seat),
+                vec![1],
+                "burst of {burst}: source 1 must survive as the sole group member",
+            );
+            assert!(slot.data_mut(|source| *source == SelectionToken(1)).is_some());
+            assert_eq!(slot.token_for_seat(&seat), Some(SelectionToken(burst)));
+        }
+    }
+
+    /// Mixed-serial stores on an Unknown seat: each serial group shrinks to its
+    /// oldest uncancelled entry, distinct serial groups stay ordered by Wayland
+    /// serial with the newest serial's token reported as current, and an echo
+    /// of an older group promotes it and adopts newer groups (R8-1).
+    #[test]
+    fn unknown_seat_mixed_serial_groups_order_by_serial_and_shrink_per_group() {
+        use crate::seat::SeatEchoBehavior::Unknown;
+        let fixture = Fixture::new();
+        let seat = fixture.seat(2);
+        let mut slot = SelectionSlot::default();
+        slot.value = Some(dummy_value());
+
+        // Serial 100: stores 1 and 2 -> shrinks to source 1 with token 2.
+        slot.pending.push(fixture.candidate_with_serial(SelectionToken(1), 100, &seat));
+        slot.settle(SelectionToken(1), 7, Unknown);
+        slot.pending.push(fixture.candidate_with_serial(SelectionToken(2), 100, &seat));
+        slot.settle(SelectionToken(2), 7, Unknown);
+
+        // Serial 101: stores 3 and 4 -> shrinks to source 3 with token 4.
+        slot.pending.push(fixture.candidate_with_serial(SelectionToken(3), 101, &seat));
+        slot.settle(SelectionToken(3), 7, Unknown);
+        slot.pending.push(fixture.candidate_with_serial(SelectionToken(4), 101, &seat));
+        slot.settle(SelectionToken(4), 7, Unknown);
+
+        assert_eq!(undecided_sources_for(&slot, &seat), vec![1, 3]);
+        assert_eq!(undecided_tokens(&slot), vec![2, 4]);
+        assert_eq!(slot.token_for_seat(&seat), Some(SelectionToken(4)));
+        assert!(slot.data_mut(|source| *source == SelectionToken(1)).is_some());
+        assert!(slot.data_mut(|source| *source == SelectionToken(3)).is_some());
+
+        // Echoing source 1's marker promotes source 1 and adopts serial 101's token (4).
+        assert!(slot.reconcile(&seat, Some(&echo(&[1]))));
+        assert!(undecided_sources_for(&slot, &seat).is_empty());
+        assert_eq!(current_token_for(&slot, &seat), Some(4));
+    }
+
+    #[test]
+    fn unknown_seat_distinct_serial_backstop_keeps_oldest_and_newest_and_settles_on_decisive_events()
+     {
         use crate::seat::SeatEchoBehavior::Unknown;
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
 
-        // Bounded oldest-first retention on an Unknown seat.
+        // Backstop cap across distinct uncancelled serials preserves the oldest
+        // (1) and newest (total) groups, evicting from the middle.
         let mut slot = SelectionSlot::default();
         slot.value = Some(dummy_value());
         let total = (UNKNOWN_SEAT_UNDECIDED_CAP + 2) as u64;
         for token in 1..=total {
-            slot.pending.push(fixture.candidate(SelectionToken(token), &seat));
+            slot.pending.push(fixture.candidate_with_serial(
+                SelectionToken(token),
+                100 + token as u32,
+                &seat,
+            ));
             slot.settle(SelectionToken(token), 7, Unknown);
         }
-        assert_eq!(undecided_tokens(&slot), (3..=total).collect::<Vec<_>>());
+        let mut expected = vec![1];
+        expected.extend(4..=total);
+        assert_eq!(undecided_sources_for(&slot, &seat), expected);
+        assert!(slot.data_mut(|source| *source == SelectionToken(1)).is_some());
+        assert!(slot.data_mut(|source| *source == SelectionToken(total)).is_some());
 
         // Decisive event 1: a later echo of an older undecided source promotes
         // it, drops older entries, and adopts newer rejected undecided entries.
@@ -2725,14 +2890,36 @@ mod selection_slot_tests {
         // the seat and clears `value` once no sources remain.
         let mut foreign_slot = SelectionSlot::default();
         foreign_slot.value = Some(dummy_value());
-        foreign_slot.pending.push(fixture.candidate(SelectionToken(1), &seat));
+        foreign_slot.pending.push(fixture.candidate_with_serial(SelectionToken(1), 200, &seat));
         foreign_slot.settle(SelectionToken(1), 7, Unknown);
-        foreign_slot.pending.push(fixture.candidate(SelectionToken(2), &seat));
+        foreign_slot.pending.push(fixture.candidate_with_serial(SelectionToken(2), 201, &seat));
         foreign_slot.settle(SelectionToken(2), 7, Unknown);
         assert!(foreign_slot.cancel(|source| *source == SelectionToken(1)));
-        assert_eq!(undecided_tokens(&foreign_slot), vec![2]);
+        assert_eq!(undecided_sources_for(&foreign_slot, &seat), vec![2]);
         assert!(!foreign_slot.reconcile(&seat, Some(&["text/plain".to_owned()])));
         assert!(foreign_slot.is_empty());
         assert!(foreign_slot.value.is_none());
+    }
+
+    #[test]
+    fn echoes_push_after_unknown_queue_settles_unknown_queue_explicitly() {
+        use crate::seat::SeatEchoBehavior::{Echoes, Unknown};
+        let fixture = Fixture::new();
+        let seat = fixture.seat(2);
+        let mut slot = SelectionSlot::default();
+        slot.value = Some(dummy_value());
+        slot.pending.push(fixture.candidate_with_serial(SelectionToken(1), 100, &seat));
+        slot.settle(SelectionToken(1), 7, Unknown);
+        slot.pending.push(fixture.candidate_with_serial(SelectionToken(2), 101, &seat));
+        slot.settle(SelectionToken(2), 7, Unknown);
+        assert_eq!(undecided_sources_for(&slot, &seat), vec![1, 2]);
+
+        // Once the seat is known to echo, settling a focus-changed candidate
+        // settles the stale Unknown queue and retains only the single Echoes
+        // focus-lost candidate.
+        slot.pending.push(fixture.candidate_with_serial(SelectionToken(3), 102, &seat));
+        slot.settle(SelectionToken(3), 8, Echoes);
+        assert_eq!(undecided_sources_for(&slot, &seat), vec![3]);
+        assert_eq!(slot.token_for_seat(&seat), Some(SelectionToken(3)));
     }
 }
