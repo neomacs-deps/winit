@@ -541,8 +541,7 @@ impl WindowAttributes {
 
     /// Sets the [`WindowType`] (window vs. popup).
     ///
-    /// Used by the Windows, Wayland and macOS backends; on X11 [`WindowType::Popup`] is not
-    /// implemented and window creation returns an error.
+    /// Used by the Windows, Wayland, X11 and macOS backends.
     /// If the type is [`WindowType::Popup`], the parent must also be set via
     /// [`with_parent_window`](Self::with_parent_window), and the position is interpreted
     /// relative to that parent.
@@ -567,14 +566,13 @@ impl WindowAttributes {
     ///
     /// ## Platform-specific
     ///
-    /// - **Wayland:** Only takes effect when the window is a [`WindowType::Popup`], since the
-    ///   Wayland positioner is part of the `xdg_popup` protocol role.
+    /// - **Wayland, X11:** Only takes effect when the window is a [`WindowType::Popup`].
     /// - **macOS, Windows:** Works for both [`WindowType::Window`] and [`WindowType::Popup`]. A
     ///   [`WindowType::Popup`] always requires a parent window to be set via
     ///   [`with_parent_window`](Self::with_parent_window). A [`WindowType::Window`] without a
     ///   parent is positioned relative to the screen's available space instead of the parent's
     ///   content area.
-    /// - **X11, Web, Android, iOS, Orbital:** No effect.
+    /// - **Web, Android, iOS, Orbital:** No effect.
     #[inline]
     pub fn with_positioner(mut self, positioner: WindowPositioner) -> Self {
         self.positioner = Some(positioner);

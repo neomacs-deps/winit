@@ -18,6 +18,10 @@ impl AaRect {
         AaRect { x, y, width, height }
     }
 
+    pub fn bounds(&self) -> ((i32, i32), (u32, u32)) {
+        ((self.x as i32, self.y as i32), (self.width.max(0) as u32, self.height.max(0) as u32))
+    }
+
     pub fn contains_point(&self, x: i64, y: i64) -> bool {
         x >= self.x && x <= self.x + self.width && y >= self.y && y <= self.y + self.height
     }
