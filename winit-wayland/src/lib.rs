@@ -140,9 +140,21 @@ pub enum SelectionOwnership {
 ///   so it no longer serves `selection`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionEvent {
-    Accepted { selection: Selection, token: SelectionToken },
-    Rejected { selection: Selection, token: SelectionToken },
-    Lost { selection: Selection, token: SelectionToken },
+    Accepted {
+        selection: Selection,
+        token: SelectionToken,
+    },
+    Rejected {
+        selection: Selection,
+        token: SelectionToken,
+        /// The confirmed source token that remains live for the rejecting
+        /// seat when the candidate was discarded, if any.
+        surviving: Option<SelectionToken>,
+    },
+    Lost {
+        selection: Selection,
+        token: SelectionToken,
+    },
 }
 
 impl SelectionEvent {
