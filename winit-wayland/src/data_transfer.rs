@@ -46,7 +46,10 @@ use winit_core::data_transfer::{
     DataTransfer, DataTransferId, DataTransferSend, SendData, TransferType, TypeHint, TypedData,
 };
 use winit_core::error::{NotSupportedError, TransferError, UnknownTransfer,FetchError};
-use crate::{Selection, SelectionError, SelectionOwnership, SelectionRelease, SelectionToken};
+use crate::{
+    Selection, SelectionError, SelectionEvent, SelectionOwnership, SelectionRelease,
+    SelectionToken,
+};
 use winit_core::event::WindowEvent;
 use winit_core::event_loop::{AsyncRequestSerial, DndAction, DragIcon};
 use winit_core::icon::RgbaIcon;
@@ -67,6 +70,18 @@ pub struct MimeType {
     mime: Arc<str>,
     hint: Option<TypeHint>,
 }
+
+/// Error returned by [`MimeType::new`] for an invalid exact MIME spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidMimeType(String);
+
+impl fmt::Display for InvalidMimeType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidMimeType {}
 
 // MIME types
 // Files
@@ -116,6 +131,28 @@ impl fmt::Display for UnexpectedCharsetError<'_> {
 }
 
 impl MimeType {
+    /// Construct a MIME type whose wire spelling is kept exactly as given.
+    ///
+    /// Unlike [`TypeHint`], this does not expand known hints into sibling
+    /// spellings: a source advertising `MimeType::new("application/x-custom")`
+    /// offers exactly that string. Validation only rejects the empty string
+    /// and embedded NUL, since Wayland admits arbitrary UTF-8 target names.
+    pub fn new(mime: impl Into<String>) -> Result<Self, InvalidMimeType> {
+        let mime = mime.into();
+        if mime.is_empty() {
+            return Err(InvalidMimeType("MIME type is empty".to_owned()));
+        }
+        if mime.as_bytes().contains(&0) {
+            return Err(InvalidMimeType("MIME type contains NUL".to_owned()));
+        }
+        Ok(Self::parse(mime))
+    }
+
+    /// The exact wire spelling of this MIME type.
+    pub fn as_str(&self) -> &str {
+        &self.mime
+    }
+
     const MIME_HINT_MAP: &[(&str, TypeHint)] = &[
         // Files
         (TEXT_URI_LIST, TypeHint::UriList),
@@ -478,6 +515,10 @@ struct SourceEntry<S> {
     source: S,
     /// Text MIME types this source advertised, without the marker.
     mime_types: Vec<String>,
+    /// Payload served only through this source. A different-MIME replacement
+    /// that the compositor rejects keeps this source's previous payload
+    /// without retaining any global history.
+    payload: Box<dyn DataTransferSend>,
 }
 
 /// Upper bound on distinct-serial undecided groups retained per seat while its
@@ -528,16 +569,24 @@ enum UndecidedSources<S> {
 }
 
 impl<S> UndecidedSources<S> {
-    fn fold_into_unknown(entries: &mut Vec<SourceEntry<S>>, incoming: SourceEntry<S>) {
+    fn fold_into_unknown(
+        entries: &mut Vec<SourceEntry<S>>,
+        incoming: SourceEntry<S>,
+        events: &mut Vec<SlotEvent>,
+    ) {
         // Within one serial group only the oldest uncancelled entry can be the
         // live selection: fold any newer same-serial store onto it and destroy
         // the rejected proxy immediately.
         if let Some(oldest) = entries.iter_mut().find(|existing| existing.serial == incoming.serial)
         {
             if oldest.mime_types == incoming.mime_types {
-                oldest.token = incoming.token;
+                let SourceEntry { token, payload, .. } = incoming;
+                events.push(SlotEvent::Rejected(oldest.token));
+                oldest.token = token;
+                oldest.payload = payload;
+            } else {
+                events.push(SlotEvent::Rejected(incoming.token));
             }
-            drop(incoming);
             return;
         }
         // Distinct serial: insert in Wayland modular serial order (oldest
@@ -553,6 +602,7 @@ impl<S> UndecidedSources<S> {
             // the oldest (index 0) and newest (last) groups, evicting the
             // second-oldest group.
             let evicted = entries.remove(1);
+            events.push(SlotEvent::Rejected(evicted.token));
             tracing::warn!(
                 seat = ?evicted.seat,
                 serial = evicted.serial,
@@ -567,12 +617,12 @@ impl<S> UndecidedSources<S> {
         Self::Unknown(vec![entry])
     }
 
-    fn push_unknown(self, entry: SourceEntry<S>) -> Self {
+    fn push_unknown(self, entry: SourceEntry<S>, events: &mut Vec<SlotEvent>) -> Self {
         let mut entries = match self {
             Self::Unknown(entries) => entries,
             Self::Echoes(prev) => vec![prev],
         };
-        Self::fold_into_unknown(&mut entries, entry);
+        Self::fold_into_unknown(&mut entries, entry, events);
         Self::Unknown(entries)
     }
 
@@ -590,20 +640,38 @@ impl<S> UndecidedSources<S> {
         }
     }
 
-    /// Remove matching sources and return `(removed_any, now_empty)`.
-    fn cancel(&mut self, matches: impl Fn(&S) -> bool) -> (bool, bool) {
+    fn payload_mut(&mut self, matches: impl Fn(&S) -> bool) -> Option<&mut dyn DataTransferSend> {
+        match self {
+            Self::Echoes(entry) => matches(&entry.source).then_some(entry.payload.as_mut()),
+            Self::Unknown(entries) => entries
+                .iter_mut()
+                .find(|entry| matches(&entry.source))
+                .map(|entry| entry.payload.as_mut()),
+        }
+    }
+
+    /// Remove matching sources and return `(removed_any, now_empty, removed_tokens)`.
+    fn cancel(&mut self, matches: impl Fn(&S) -> bool) -> (bool, bool, Vec<SelectionToken>) {
         match self {
             Self::Echoes(entry) => {
                 if matches(&entry.source) {
-                    (true, true)
+                    (true, true, vec![entry.token])
                 } else {
-                    (false, false)
+                    (false, false, Vec::new())
                 }
             },
             Self::Unknown(entries) => {
                 let before = entries.len();
-                entries.retain(|entry| !matches(&entry.source));
-                (entries.len() != before, entries.is_empty())
+                let mut removed = Vec::new();
+                entries.retain(|entry| {
+                    if matches(&entry.source) {
+                        removed.push(entry.token);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                (entries.len() != before, entries.is_empty(), removed)
             },
         }
     }
@@ -644,20 +712,27 @@ impl<S> UndecidedSources<S> {
 /// - `undecided` maps each seat (unique by construction) to its post-sync ambiguous sources, with
 ///   per-state retention encoded in [`UndecidedSources`].
 /// - `pending` holds stores whose `wl_display.sync` has not completed yet, oldest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotEvent {
+    Accepted(SelectionToken),
+    Rejected(SelectionToken),
+    Lost(SelectionToken),
+}
+
 struct SelectionSlot<S> {
-    value: Option<Box<dyn DataTransferSend>>,
     current: Vec<SourceEntry<S>>,
     undecided: HashMap<ObjectId, UndecidedSources<S>>,
     pending: Vec<Candidate<S>>,
+    events: Vec<SlotEvent>,
 }
 
 impl<S> Default for SelectionSlot<S> {
     fn default() -> Self {
         Self {
-            value: None,
             current: Vec::new(),
             undecided: HashMap::default(),
             pending: Vec::new(),
+            events: Vec::new(),
         }
     }
 }
@@ -666,7 +741,6 @@ impl<S> std::fmt::Debug for SelectionSlot<S> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SelectionSlot")
-            .field("has_value", &self.value.is_some())
             .field("current", &self.current.iter().map(|entry| entry.token).collect::<Vec<_>>())
             .field(
                 "undecided",
@@ -714,6 +788,7 @@ impl<S> SelectionSlot<S> {
             })
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.current.is_empty() && self.undecided.is_empty() && self.pending.is_empty()
     }
@@ -745,46 +820,106 @@ impl<S> SelectionSlot<S> {
         self.undecided.contains_key(seat)
     }
 
-    /// The local value if `matches` names one of this slot's live sources.
-    ///
-    /// The source is only the channel the compositor holds; every channel
-    /// serves the slot's current value.
+    /// The payload owned by the source `matches` names, if this slot still
+    /// holds that source.
     fn data_mut(&mut self, matches: impl Fn(&S) -> bool) -> Option<&mut dyn DataTransferSend> {
-        let ours = self.pending.iter().any(|candidate| matches(&candidate.entry.source))
-            || self.undecided.values().any(|sources| sources.any_source(&matches))
-            || self.current.iter().any(|entry| matches(&entry.source));
-        if !ours {
-            return None;
+        if let Some(candidate) =
+            self.pending.iter_mut().find(|candidate| matches(&candidate.entry.source))
+        {
+            return Some(candidate.entry.payload.as_mut());
         }
-        self.value.as_deref_mut()
+        if let Some((_, sources)) =
+            self.undecided.iter_mut().find(|(_, sources)| sources.any_source(&matches))
+        {
+            if let Some(payload) = sources.payload_mut(&matches) {
+                return Some(payload);
+            }
+        }
+        if let Some(entry) = self.current.iter_mut().find(|entry| matches(&entry.source)) {
+            return Some(entry.payload.as_mut());
+        }
+        None
+    }
+
+    fn record_rejected_sources(&mut self, removed: impl IntoIterator<Item = SelectionToken>) {
+        for token in removed {
+            self.events.push(SlotEvent::Rejected(token));
+        }
     }
 
     fn cancel(&mut self, matches: impl Fn(&S) -> bool) -> bool {
-        let pending = self.pending.len();
-        self.pending.retain(|candidate| !matches(&candidate.entry.source));
+        let pending_before = self.pending.len();
+        let mut removed_tokens = Vec::new();
+        self.pending.retain(|candidate| {
+            if matches(&candidate.entry.source) {
+                removed_tokens.push(candidate.entry.token);
+                false
+            } else {
+                true
+            }
+        });
+        self.record_rejected_sources(removed_tokens);
+
         let mut removed_undecided = false;
+        let mut removed_undecided_tokens = Vec::new();
         self.undecided.retain(|_, sources| {
-            let (removed, empty) = sources.cancel(&matches);
+            let (removed, empty, tokens) = sources.cancel(&matches);
             removed_undecided |= removed;
+            removed_undecided_tokens.extend(tokens);
             !empty
         });
-        let current = self.current.len();
-        self.current.retain(|entry| !matches(&entry.source));
-        if self.is_empty() {
-            self.value = None;
+        self.record_rejected_sources(removed_undecided_tokens);
+
+        let current_before = self.current.len();
+        let mut lost_tokens = Vec::new();
+        self.current.retain(|entry| {
+            if matches(&entry.source) {
+                lost_tokens.push(entry.token);
+                false
+            } else {
+                true
+            }
+        });
+        for token in lost_tokens {
+            self.events.push(SlotEvent::Lost(token));
         }
-        pending != self.pending.len() || removed_undecided || current != self.current.len()
+        pending_before != self.pending.len()
+            || removed_undecided
+            || current_before != self.current.len()
     }
 
     /// Drop every source owned on `seat`, after that seat disappeared or a
     /// disown targeted it.
     fn clear_seat(&mut self, seat: &ObjectId) {
-        self.pending.retain(|candidate| &candidate.entry.seat != seat);
-        self.undecided.remove(seat);
-        self.current.retain(|entry| &entry.seat != seat);
-        if self.is_empty() {
-            self.value = None;
+        let mut removed_tokens = Vec::new();
+        self.pending.retain(|candidate| {
+            if &candidate.entry.seat == seat {
+                removed_tokens.push(candidate.entry.token);
+                false
+            } else {
+                true
+            }
+        });
+        self.record_rejected_sources(removed_tokens);
+        if let Some(sources) = self.undecided.remove(seat) {
+            self.record_rejected_sources(sources.tokens());
         }
+        let mut lost_tokens = Vec::new();
+        self.current.retain(|entry| {
+            if &entry.seat == seat {
+                lost_tokens.push(entry.token);
+                false
+            } else {
+                true
+            }
+        });
+        for token in lost_tokens {
+            self.events.push(SlotEvent::Lost(token));
+        }
+    }
+
+    fn take_events(&mut self) -> Vec<SlotEvent> {
+        mem::take(&mut self.events)
     }
 
     fn candidate_seat(&self, token: SelectionToken) -> Option<ObjectId> {
@@ -809,11 +944,17 @@ impl<S> SelectionSlot<S> {
                 if matches!(self.undecided.get(&seat), Some(UndecidedSources::Unknown(_))) {
                     self.drain_undecided_on(&seat);
                 }
-                self.undecided.insert(seat, UndecidedSources::Echoes(entry));
+                if let Some(previous) =
+                    self.undecided.insert(seat, UndecidedSources::Echoes(entry))
+                {
+                    for previous in previous.into_vec() {
+                        self.events.push(SlotEvent::Rejected(previous.token));
+                    }
+                }
             },
             crate::seat::SeatEchoBehavior::Unknown => {
                 let updated = match self.undecided.remove(&seat) {
-                    Some(existing) => existing.push_unknown(entry),
+                    Some(existing) => existing.push_unknown(entry, &mut self.events),
                     None => UndecidedSources::new_unknown(entry),
                 };
                 self.undecided.insert(seat, updated);
@@ -832,11 +973,9 @@ impl<S> SelectionSlot<S> {
             if current_live {
                 self.adopt_entry(entry);
             } else {
+                self.events.push(SlotEvent::Rejected(entry.token));
                 drop(entry);
             }
-        }
-        if self.is_empty() {
-            self.value = None;
         }
     }
 
@@ -866,9 +1005,9 @@ impl<S> SelectionSlot<S> {
         let current_live = self.current.iter().any(|entry| entry.seat == seat);
         if current_live {
             // The compositor kept an earlier source of ours, so this store was
-            // not accepted: hand its token to the live channel, which already
-            // serves the newest value. Rejection and adoption are the same
-            // event here (R4-2).
+            // not accepted: hand its token to the live channel, which now
+            // serves the rejected candidate's payload when the target set
+            // matches (R4-2), or keep the earlier payload and drop it.
             self.adopt_entry(candidate.entry);
             return;
         }
@@ -876,12 +1015,9 @@ impl<S> SelectionSlot<S> {
             crate::seat::SeatEchoBehavior::Echoes if candidate.focus_epoch == focus_epoch => {
                 // No live source, the seat never lost focus, and this seat's
                 // compositor is known to echo markers on acceptance: silence
-                // proves the store was silently ignored. Destroy it (R4-1) and
-                // clear the slot's local value if no other source remains.
+                // proves the store was silently ignored. Destroy it (R4-1).
+                self.events.push(SlotEvent::Rejected(candidate.entry.token));
                 drop(candidate);
-                if self.is_empty() {
-                    self.value = None;
-                }
             },
             crate::seat::SeatEchoBehavior::Echoes | crate::seat::SeatEchoBehavior::Unknown => {
                 // Focus changed before the sync, or this seat has not yet been
@@ -918,10 +1054,18 @@ impl<S> SelectionSlot<S> {
     /// already replaced when the candidate was stored; only the rejected
     /// entry's proxy is destroyed here.
     fn adopt_entry(&mut self, rejected: SourceEntry<S>) {
+        let token = rejected.token;
         if let Some(current) = self.current.iter_mut().find(|entry| entry.seat == rejected.seat)
             && current.mime_types == rejected.mime_types
         {
-            current.token = rejected.token;
+            let SourceEntry { payload, .. } = rejected;
+            let replaced_token = current.token;
+            current.token = token;
+            current.payload = payload;
+            self.events.push(SlotEvent::Lost(replaced_token));
+            self.events.push(SlotEvent::Accepted(token));
+        } else {
+            self.events.push(SlotEvent::Rejected(token));
         }
     }
 
@@ -948,17 +1092,37 @@ impl<S> SelectionSlot<S> {
             // Entries before `index` in `pending` and every `undecided` source
             // on `seat` were stored before the accepted one: the compositor
             // services one selection per seat, so they are superseded here.
+            let mut dropped_tokens = Vec::new();
             self.pending = self
                 .pending
                 .drain(..)
                 .enumerate()
                 .filter_map(|(position, entry)| {
-                    (&entry.entry.seat != seat || position >= index).then_some(entry)
+                    if &entry.entry.seat == seat && position < index {
+                        dropped_tokens.push(entry.entry.token);
+                        None
+                    } else {
+                        Some(entry)
+                    }
                 })
                 .collect();
-            let _ = self.take_undecided_on(seat);
+            self.record_rejected_sources(dropped_tokens);
+            if let Some(sources) = self.take_undecided_on(seat) {
+                self.record_rejected_sources(sources.tokens());
+            }
+            let replaced: Vec<_> = self
+                .current
+                .iter()
+                .filter(|entry| &entry.seat == seat)
+                .map(|entry| entry.token)
+                .collect();
             self.current.retain(|entry| &entry.seat != seat);
+            for token in replaced {
+                self.events.push(SlotEvent::Lost(token));
+            }
+            let accepted = candidate.entry.token;
             self.current.push(candidate.entry);
+            self.events.push(SlotEvent::Accepted(accepted));
             return true;
         }
         if let Some(matched) =
@@ -968,10 +1132,24 @@ impl<S> SelectionSlot<S> {
             let mut entries = sources.into_vec();
             let newer = entries.split_off(matched + 1);
             let promoted = entries.pop().expect("matched index in bounds");
-            drop(entries);
+            self.record_rejected_sources(entries.into_iter().map(|entry| entry.token));
+            let replaced: Vec<_> = self
+                .current
+                .iter()
+                .filter(|entry| &entry.seat == seat)
+                .map(|entry| entry.token)
+                .collect();
             self.current.retain(|entry| &entry.seat != seat);
+            for token in replaced {
+                self.events.push(SlotEvent::Lost(token));
+            }
+            let accepted = promoted.token;
             self.current.push(promoted);
+            self.events.push(SlotEvent::Accepted(accepted));
             for rejected in newer {
+                // Each newer rejected entry either transfers its payload to
+                // the live source when MIME sets match (recording acceptance)
+                // or drops its payload (recording rejection).
                 self.adopt_entry(rejected);
             }
             return true;
@@ -1570,6 +1748,22 @@ impl WinitState {
     /// Ownership is a property of this process's outgoing source on the
     /// focused seat, never of an incoming offer. An unresolved candidate is
     /// reported as owned until its sync settles it.
+    /// Drain settlement events from both outgoing selection slots.
+    pub(crate) fn take_selection_events(&mut self) -> Vec<SelectionEvent> {
+        let clipboard = self.data_transfer_state.clipboard_selection.take_events();
+        let primary = self.data_transfer_state.primary_selection.take_events();
+        let translate = |selection: Selection, event: SlotEvent| match event {
+            SlotEvent::Accepted(token) => SelectionEvent::Accepted { selection, token },
+            SlotEvent::Rejected(token) => SelectionEvent::Rejected { selection, token },
+            SlotEvent::Lost(token) => SelectionEvent::Lost { selection, token },
+        };
+        clipboard
+            .into_iter()
+            .map(|event| translate(Selection::Clipboard, event))
+            .chain(primary.into_iter().map(|event| translate(Selection::Primary, event)))
+            .collect()
+    }
+
     pub(crate) fn selection_ownership(&self, selection: Selection) -> SelectionOwnership {
         let Some((seat_id, seat)) = self.focused_seat_entry() else {
             return SelectionOwnership::Unobservable;
@@ -1643,7 +1837,6 @@ impl WinitState {
                 source.set_selection(device, serial);
                 let sync = connection.display().sync(queue_handle, sync_data);
                 let slot = &mut self.data_transfer_state.clipboard_selection;
-                slot.value = Some(send_data);
                 slot.pending.push(Candidate {
                     entry: SourceEntry {
                         token,
@@ -1652,6 +1845,7 @@ impl WinitState {
                         seat: seat_id,
                         source,
                         mime_types: text_types,
+                        payload: send_data,
                     },
                     _sync: sync,
                     focus_epoch,
@@ -1668,7 +1862,6 @@ impl WinitState {
                 source.set_selection(device, serial);
                 let sync = connection.display().sync(queue_handle, sync_data);
                 let slot = &mut self.data_transfer_state.primary_selection;
-                slot.value = Some(send_data);
                 slot.pending.push(Candidate {
                     entry: SourceEntry {
                         token,
@@ -1677,6 +1870,7 @@ impl WinitState {
                         seat: seat_id,
                         source,
                         mime_types: text_types,
+                        payload: send_data,
                     },
                     _sync: sync,
                     focus_epoch,
@@ -2394,9 +2588,17 @@ mod selection_slot_tests {
     use wayland_client::protocol::wl_seat::WlSeat;
     use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
 
+    use std::ops::ControlFlow;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use winit_core::data_transfer::{
+        DataTransfer, DataTransferSend, SendData, TransferType, TypeHint,
+    };
+
     use super::{
-        Candidate, SelectionSlot, SelectionSyncData, SourceEntry, UNKNOWN_SEAT_UNDECIDED_CAP,
-        marker_mime,
+        Candidate, MimeType, SelectionSlot, SelectionSyncData, SourceEntry,
+        UNKNOWN_SEAT_UNDECIDED_CAP, marker_mime,
     };
     use crate::{Selection, SelectionToken};
 
@@ -2487,6 +2689,7 @@ mod selection_slot_tests {
             seat: seat.clone(),
             source: token,
             mime_types: vec!["text/plain;charset=utf-8".to_owned()],
+            payload: dummy_value(),
         }
     }
 
@@ -2564,7 +2767,6 @@ mod selection_slot_tests {
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.value = Some(dummy_value());
         slot.pending.push(fixture.candidate(SelectionToken(1), &seat));
 
         // No echo, seat never lost focus, and compositor is known to echo:
@@ -2572,7 +2774,6 @@ mod selection_slot_tests {
         slot.settle(SelectionToken(1), 7, crate::seat::SeatEchoBehavior::Echoes);
 
         assert!(slot.is_empty());
-        assert!(slot.value.is_none());
         assert_eq!(slot.token_for_seat(&seat), None);
     }
 
@@ -2581,7 +2782,6 @@ mod selection_slot_tests {
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.value = Some(dummy_value());
         slot.pending.push(fixture.candidate(SelectionToken(1), &seat));
 
         // On an untested compositor that never echoes markers back to the
@@ -2589,7 +2789,7 @@ mod selection_slot_tests {
         slot.settle(SelectionToken(1), 7, crate::seat::SeatEchoBehavior::Unknown);
 
         assert_eq!(slot.token_for_seat(&seat), Some(SelectionToken(1)));
-        assert!(slot.value.is_some());
+        assert!(!slot.is_empty());
         assert!(pending_tokens(&slot).is_empty());
         assert_eq!(undecided_tokens(&slot), vec![1]);
     }
@@ -2615,7 +2815,6 @@ mod selection_slot_tests {
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.value = Some(dummy_value());
         slot.pending.push(fixture.candidate(SelectionToken(1), &seat));
 
         // The seat lost focus before the sync, so silence decides nothing.
@@ -2632,7 +2831,6 @@ mod selection_slot_tests {
         slot.settle_undecided_on_seat(&seat, crate::seat::SeatEchoBehavior::Echoes);
 
         assert!(slot.is_empty());
-        assert!(slot.value.is_none());
         assert_eq!(slot.token_for_seat(&seat), None);
     }
 
@@ -2774,7 +2972,6 @@ mod selection_slot_tests {
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.value = Some(dummy_value());
         slot.pending.push(fixture.candidate(SelectionToken(1), &seat));
         slot.settle(SelectionToken(1), 7, Unknown);
         // The compositor accepts store 2 and cancels source 1 before 2's done.
@@ -2782,7 +2979,7 @@ mod selection_slot_tests {
         assert!(slot.cancel(|source| *source == SelectionToken(1)));
         slot.settle(SelectionToken(2), 7, Unknown);
         assert_eq!(slot.token_for_seat(&seat), Some(SelectionToken(2)));
-        assert!(slot.value.is_some());
+        assert!(!slot.is_empty());
         // Focus return on an Unknown seat settles nothing.
         slot.settle_undecided_on_seat(&seat, Unknown);
         assert_eq!(slot.token_for_seat(&seat), Some(SelectionToken(2)));
@@ -2798,7 +2995,6 @@ mod selection_slot_tests {
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.value = Some(dummy_value());
         slot.pending.push(fixture.candidate_with_serial(SelectionToken(1), 42, &seat));
         slot.settle(SelectionToken(1), 7, Unknown);
         slot.pending.push(fixture.candidate_with_serial(SelectionToken(2), 42, &seat));
@@ -2825,7 +3021,6 @@ mod selection_slot_tests {
             let fixture = Fixture::new();
             let seat = fixture.seat(2);
             let mut slot = SelectionSlot::default();
-            slot.value = Some(dummy_value());
             for token in 1..=burst {
                 slot.pending.push(fixture.candidate_with_serial(SelectionToken(token), 42, &seat));
                 slot.settle(SelectionToken(token), 7, Unknown);
@@ -2850,7 +3045,6 @@ mod selection_slot_tests {
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.value = Some(dummy_value());
 
         // Serial 100: stores 1 and 2 -> shrinks to source 1 with token 2.
         slot.pending.push(fixture.candidate_with_serial(SelectionToken(1), 100, &seat));
@@ -2886,7 +3080,6 @@ mod selection_slot_tests {
         // Backstop cap across distinct uncancelled serials preserves the oldest
         // (1) and newest (total) groups, evicting from the middle.
         let mut slot = SelectionSlot::default();
-        slot.value = Some(dummy_value());
         let total = (UNKNOWN_SEAT_UNDECIDED_CAP + 2) as u64;
         for token in 1..=total {
             slot.pending.push(fixture.candidate_with_serial(
@@ -2911,7 +3104,6 @@ mod selection_slot_tests {
         // Decisive event 2: a foreign offer settles all undecided sources on
         // the seat and clears `value` once no sources remain.
         let mut foreign_slot = SelectionSlot::default();
-        foreign_slot.value = Some(dummy_value());
         foreign_slot.pending.push(fixture.candidate_with_serial(SelectionToken(1), 200, &seat));
         foreign_slot.settle(SelectionToken(1), 7, Unknown);
         foreign_slot.pending.push(fixture.candidate_with_serial(SelectionToken(2), 201, &seat));
@@ -2920,7 +3112,280 @@ mod selection_slot_tests {
         assert_eq!(undecided_sources_for(&foreign_slot, &seat), vec![2]);
         assert!(!foreign_slot.reconcile(&seat, Some(&["text/plain".to_owned()])));
         assert!(foreign_slot.is_empty());
-        assert!(foreign_slot.value.is_none());
+    }
+
+    struct TaggedPayload {
+        tag: u8,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl std::fmt::Debug for TaggedPayload {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TaggedPayload").field("tag", &self.tag).finish()
+        }
+    }
+
+    impl Drop for TaggedPayload {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl DataTransfer for TaggedPayload {
+        fn for_each_available_type<'this>(
+            &'this self,
+            func: &'_ mut dyn FnMut(&'this dyn TransferType) -> ControlFlow<()>,
+        ) {
+            let _ = func(&TypeHint::Plaintext);
+        }
+    }
+
+    impl DataTransferSend for TaggedPayload {
+        fn data_for_type(&self, _: &dyn TransferType) -> Option<SendData> {
+            Some(SendData::SharedBytes(Arc::from(vec![self.tag])))
+        }
+    }
+
+    fn tagged_entry(
+        token: SelectionToken,
+        serial: u32,
+        seat: &ObjectId,
+        tag: u8,
+        drops: &Arc<AtomicUsize>,
+    ) -> SourceEntry<SelectionToken> {
+        let mut entry = entry_with_serial(token, serial, seat);
+        entry.payload = Box::new(TaggedPayload { tag, drops: Arc::clone(drops) });
+        entry
+    }
+
+    fn candidate_with_entry(
+        fixture: &Fixture,
+        entry: SourceEntry<SelectionToken>,
+    ) -> Candidate<SelectionToken> {
+        let token = entry.token;
+        Candidate { entry, _sync: fixture.sync(token), focus_epoch: 7 }
+    }
+
+    fn served_tag(slot: &mut SelectionSlot<SelectionToken>, source: SelectionToken) -> Option<u8> {
+        let payload = slot.data_mut(|candidate| *candidate == source)?;
+        let SendData::SharedBytes(bytes) =
+            payload.data_for_type(&TypeHint::Plaintext)?
+        else {
+            return None;
+        };
+        bytes.first().copied()
+    }
+
+    #[test]
+    fn exact_mime_types_preserve_spelling_and_reject_invalid_input() {
+        let plain = MimeType::new("text/plain").expect("valid MIME");
+        assert_eq!(plain.as_str(), "text/plain");
+        assert_eq!(plain.hint, Some(TypeHint::Plaintext));
+
+        let utf8 = MimeType::new("text/plain;charset=utf-8").expect("valid MIME");
+        assert_eq!(utf8.as_str(), "text/plain;charset=utf-8");
+        assert_eq!(utf8.hint, Some(TypeHint::Plaintext));
+        assert_ne!(plain, utf8);
+
+        let custom = MimeType::new("application/x-neomacs-selection+test").expect("valid MIME");
+        assert_eq!(custom.as_str(), "application/x-neomacs-selection+test");
+        assert_eq!(custom.hint, None);
+
+        assert_eq!(MimeType::new("").unwrap_err().to_string(), "MIME type is empty");
+        assert_eq!(MimeType::new("text/plain\0suffix").unwrap_err().to_string(), "MIME type contains NUL");
+    }
+
+    #[test]
+    fn accepted_sources_serve_their_own_payload_and_supersession_reports_loss() {
+        let fixture = Fixture::new();
+        let seat = fixture.seat(2);
+        let mut slot = SelectionSlot::default();
+        let drops_first = Arc::new(AtomicUsize::new(0));
+        let drops_second = Arc::new(AtomicUsize::new(0));
+
+        slot.pending.push(candidate_with_entry(
+            &fixture,
+            tagged_entry(SelectionToken(1), 100, &seat, 0x11, &drops_first),
+        ));
+        assert!(slot.reconcile(&seat, Some(&echo(&[1]))));
+        assert_eq!(slot.take_events(), vec![super::SlotEvent::Accepted(SelectionToken(1))]);
+        assert_eq!(drops_first.load(Ordering::SeqCst), 0);
+        assert_eq!(served_tag(&mut slot, SelectionToken(1)), Some(0x11));
+
+        slot.pending.push(candidate_with_entry(
+            &fixture,
+            tagged_entry(SelectionToken(2), 101, &seat, 0x22, &drops_second),
+        ));
+        assert!(slot.reconcile(&seat, Some(&echo(&[2]))));
+        assert_eq!(
+            slot.take_events(),
+            vec![
+                super::SlotEvent::Lost(SelectionToken(1)),
+                super::SlotEvent::Accepted(SelectionToken(2)),
+            ],
+        );
+        assert_eq!(drops_first.load(Ordering::SeqCst), 1);
+        assert_eq!(drops_second.load(Ordering::SeqCst), 0);
+        assert_eq!(served_tag(&mut slot, SelectionToken(1)), None);
+        assert_eq!(served_tag(&mut slot, SelectionToken(2)), Some(0x22));
+
+        assert!(slot.cancel(|source| *source == SelectionToken(2)));
+        assert_eq!(slot.take_events(), vec![super::SlotEvent::Lost(SelectionToken(2))]);
+        assert_eq!(drops_second.load(Ordering::SeqCst), 1);
+        assert_eq!(served_tag(&mut slot, SelectionToken(2)), None);
+    }
+
+    #[test]
+    fn adopted_live_source_reports_loss_and_acceptance_and_serves_new_payload() {
+        let fixture = Fixture::new();
+        let seat = fixture.seat(2);
+        let mut slot = SelectionSlot::default();
+        let drops_old = Arc::new(AtomicUsize::new(0));
+        let drops_new = Arc::new(AtomicUsize::new(0));
+
+        slot.current.push(tagged_entry(
+            SelectionToken(1),
+            100,
+            &seat,
+            0x11,
+            &drops_old,
+        ));
+        slot.pending.push(candidate_with_entry(
+            &fixture,
+            tagged_entry(SelectionToken(2), 101, &seat, 0x22, &drops_new),
+        ));
+        slot.settle(
+            SelectionToken(2),
+            7,
+            crate::seat::SeatEchoBehavior::Echoes,
+        );
+
+        assert_eq!(
+            slot.take_events(),
+            vec![
+                super::SlotEvent::Lost(SelectionToken(1)),
+                super::SlotEvent::Accepted(SelectionToken(2)),
+            ],
+        );
+        assert_eq!(drops_old.load(Ordering::SeqCst), 1);
+        assert_eq!(drops_new.load(Ordering::SeqCst), 0);
+        assert_eq!(current_token(&slot), Some(2));
+        // The live proxy keeps its source identity while the adopted token
+        // names the newest value served through that proxy.
+        assert_eq!(served_tag(&mut slot, SelectionToken(1)), Some(0x22));
+        assert_eq!(served_tag(&mut slot, SelectionToken(2)), None);
+    }
+
+    #[test]
+    fn rejected_store_drops_its_payload_and_keeps_the_live_source() {
+        let fixture = Fixture::new();
+        let seat_a = fixture.seat(2);
+        let seat_b = fixture.seat(3);
+        let mut slot = SelectionSlot::default();
+        let drops_live = Arc::new(AtomicUsize::new(0));
+        let drops_rejected = Arc::new(AtomicUsize::new(0));
+
+        slot.current.push(tagged_entry(
+            SelectionToken(1),
+            100,
+            &seat_a,
+            0x11,
+            &drops_live,
+        ));
+        slot.pending.push(candidate_with_entry(
+            &fixture,
+            tagged_entry(SelectionToken(2), 101, &seat_b, 0x22, &drops_rejected),
+        ));
+        slot.settle(
+            SelectionToken(2),
+            7,
+            crate::seat::SeatEchoBehavior::Echoes,
+        );
+
+        assert_eq!(slot.take_events(), vec![super::SlotEvent::Rejected(SelectionToken(2))]);
+        assert_eq!(drops_rejected.load(Ordering::SeqCst), 1);
+        assert_eq!(drops_live.load(Ordering::SeqCst), 0);
+        assert_eq!(served_tag(&mut slot, SelectionToken(1)), Some(0x11));
+    }
+
+    #[test]
+    fn same_serial_fold_keeps_one_source_and_drops_superseded_payload() {
+        let fixture = Fixture::new();
+        let seat = fixture.seat(2);
+        let mut slot = SelectionSlot::default();
+        let drops_first = Arc::new(AtomicUsize::new(0));
+        let drops_second = Arc::new(AtomicUsize::new(0));
+
+        slot.pending.push(candidate_with_entry(
+            &fixture,
+            tagged_entry(SelectionToken(1), 42, &seat, 0x11, &drops_first),
+        ));
+        slot.settle(SelectionToken(1), 7, crate::seat::SeatEchoBehavior::Unknown);
+        slot.pending.push(candidate_with_entry(
+            &fixture,
+            tagged_entry(SelectionToken(2), 42, &seat, 0x22, &drops_second),
+        ));
+        slot.settle(SelectionToken(2), 7, crate::seat::SeatEchoBehavior::Unknown);
+
+        assert_eq!(
+            slot.take_events(),
+            vec![super::SlotEvent::Rejected(SelectionToken(1))],
+        );
+        assert_eq!(undecided_sources_for(&slot, &seat), vec![1]);
+        assert_eq!(undecided_tokens(&slot), vec![2]);
+        assert_eq!(drops_first.load(Ordering::SeqCst), 1);
+        assert_eq!(drops_second.load(Ordering::SeqCst), 0);
+        assert_eq!(served_tag(&mut slot, SelectionToken(1)), Some(0x22));
+
+        // Mismatched MIME targets leave the oldest source untouched and reject
+        // the incoming candidate's payload.
+        let drops_third = Arc::new(AtomicUsize::new(0));
+        let mut mismatched = entry_with_serial(SelectionToken(3), 42, &seat);
+        mismatched.mime_types = vec!["application/x-other".to_owned()];
+        mismatched.payload = Box::new(TaggedPayload {
+            tag: 0x33,
+            drops: Arc::clone(&drops_third),
+        });
+        slot.pending.push(candidate_with_entry(&fixture, mismatched));
+        slot.settle(SelectionToken(3), 7, crate::seat::SeatEchoBehavior::Unknown);
+
+        assert_eq!(
+            slot.take_events(),
+            vec![super::SlotEvent::Rejected(SelectionToken(3))],
+        );
+        assert_eq!(undecided_sources_for(&slot, &seat), vec![1]);
+        assert_eq!(undecided_tokens(&slot), vec![2]);
+        assert_eq!(drops_third.load(Ordering::SeqCst), 1);
+        assert_eq!(served_tag(&mut slot, SelectionToken(1)), Some(0x22));
+    }
+
+    #[test]
+    fn focus_lost_echo_queue_replacement_rejects_and_drops_previous_payload() {
+        let fixture = Fixture::new();
+        let seat = fixture.seat(2);
+        let mut slot = SelectionSlot::default();
+        let drops_first = Arc::new(AtomicUsize::new(0));
+        let drops_second = Arc::new(AtomicUsize::new(0));
+
+        slot.pending.push(candidate_with_entry(
+            &fixture,
+            tagged_entry(SelectionToken(1), 100, &seat, 0x11, &drops_first),
+        ));
+        slot.settle(SelectionToken(1), 8, crate::seat::SeatEchoBehavior::Echoes);
+        slot.pending.push(candidate_with_entry(
+            &fixture,
+            tagged_entry(SelectionToken(2), 101, &seat, 0x22, &drops_second),
+        ));
+        slot.settle(SelectionToken(2), 8, crate::seat::SeatEchoBehavior::Echoes);
+
+        assert_eq!(
+            slot.take_events(),
+            vec![super::SlotEvent::Rejected(SelectionToken(1))],
+        );
+        assert_eq!(drops_first.load(Ordering::SeqCst), 1);
+        assert_eq!(drops_second.load(Ordering::SeqCst), 0);
+        assert_eq!(undecided_tokens(&slot), vec![2]);
+        assert_eq!(served_tag(&mut slot, SelectionToken(2)), Some(0x22));
     }
 
     #[test]
@@ -2929,7 +3394,6 @@ mod selection_slot_tests {
         let fixture = Fixture::new();
         let seat = fixture.seat(2);
         let mut slot = SelectionSlot::default();
-        slot.value = Some(dummy_value());
         slot.pending.push(fixture.candidate_with_serial(SelectionToken(1), 100, &seat));
         slot.settle(SelectionToken(1), 7, Unknown);
         slot.pending.push(fixture.candidate_with_serial(SelectionToken(2), 101, &seat));
@@ -2957,12 +3421,10 @@ mod selection_slot_tests {
         let mut echo_behavior = Unknown;
 
         let mut clipboard = SelectionSlot::default();
-        clipboard.value = Some(dummy_value());
         clipboard.pending.push(fixture.candidate_with_serial(SelectionToken(1), 100, &seat));
         clipboard.settle(SelectionToken(1), 8, echo_behavior);
 
         let mut primary = SelectionSlot::default();
-        primary.value = Some(dummy_value());
         primary.pending.push(fixture.candidate_with_serial(SelectionToken(2), 101, &seat));
         primary.settle(SelectionToken(2), 8, echo_behavior);
         assert_eq!(undecided_sources_for(&primary, &seat), vec![2]);
@@ -2994,12 +3456,11 @@ mod selection_slot_tests {
             &mut echo_behavior,
         ));
         assert_eq!(current_token_for(&primary, &seat), Some(2));
-        assert!(primary.value.is_some());
+        assert!(!primary.is_empty());
 
         // When PRIMARY was NOT echoed (empty/stale on enter), the subsequent
         // focus-enter sync settles it cleanly now that echo_behavior == Echoes.
         let mut un_echoed_primary = SelectionSlot::default();
-        un_echoed_primary.value = Some(dummy_value());
         un_echoed_primary.pending.push(fixture.candidate_with_serial(
             SelectionToken(3),
             102,
@@ -3008,6 +3469,5 @@ mod selection_slot_tests {
         un_echoed_primary.settle(SelectionToken(3), 8, Unknown);
         un_echoed_primary.settle_undecided_on_seat(&seat, echo_behavior);
         assert!(un_echoed_primary.is_empty());
-        assert!(un_echoed_primary.value.is_none());
     }
 }

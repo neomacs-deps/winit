@@ -973,6 +973,11 @@ impl ActiveEventLoop {
         }
     }
 
+    pub(crate) fn take_selection_events(&self) -> Vec<crate::SelectionEvent> {
+        self.dispatch_received_events();
+        self.state.borrow_mut().take_selection_events()
+    }
+
     pub(crate) fn set_selection(
         &self,
         selection: Selection,

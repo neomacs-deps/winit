@@ -53,7 +53,7 @@ mod state;
 mod types;
 mod window;
 
-pub use self::data_transfer::{DataOffer, DragSource, MimeData, MimeType};
+pub use self::data_transfer::{DataOffer, DragSource, InvalidMimeType, MimeData, MimeType};
 pub use self::event_loop::{ActiveEventLoop, EventLoop};
 pub use self::popup::Popup;
 pub use self::window::Window;
@@ -126,6 +126,41 @@ pub enum SelectionOwnership {
     None,
     /// No focused seat observes the selection, so ownership is unknown.
     Unobservable,
+}
+
+/// Settlement of one outgoing selection source.
+///
+/// Every token created by [`ActiveEventLoopExtWayland::set_selection`] is
+/// settled exactly once as `Accepted` or `Rejected`; a token that was accepted
+/// can later be displaced and reported `Lost`:
+/// - `Accepted`: `token` is now the selection owner and its own payload is the
+///   one requests are served from;
+/// - `Rejected`: the candidate was discarded and its payload dropped;
+/// - `Lost`: a previously accepted token was superseded, cancelled, or removed,
+///   so it no longer serves `selection`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionEvent {
+    Accepted { selection: Selection, token: SelectionToken },
+    Rejected { selection: Selection, token: SelectionToken },
+    Lost { selection: Selection, token: SelectionToken },
+}
+
+impl SelectionEvent {
+    pub const fn selection(self) -> Selection {
+        match self {
+            Self::Accepted { selection, .. }
+            | Self::Rejected { selection, .. }
+            | Self::Lost { selection, .. } => selection,
+        }
+    }
+
+    pub const fn token(self) -> SelectionToken {
+        match self {
+            Self::Accepted { token, .. }
+            | Self::Rejected { token, .. }
+            | Self::Lost { token, .. } => token,
+        }
+    }
 }
 
 /// Outcome of [`ActiveEventLoopExtWayland::clear_selection`].
@@ -325,6 +360,13 @@ pub trait ActiveEventLoopExtWayland {
     /// after this drain is observed by the next query.
     fn selection_offer(&self, selection: Selection) -> Option<SelectionOffer>;
 
+    /// Drain settlement events for this process's outgoing selection sources.
+    ///
+    /// Dispatches events already received by Winit's queue before draining, so
+    /// callers observe accepted/rejected/lost transitions without a separate
+    /// ownership poll.
+    fn take_selection_events(&self) -> Vec<SelectionEvent>;
+
     /// Store `send_data` as `selection`.
     ///
     /// Returns the token naming the candidate source. The previous source is
@@ -364,6 +406,12 @@ impl ActiveEventLoopExtWayland for dyn CoreActiveEventLoop + '_ {
 
     fn selection_offer(&self, selection: Selection) -> Option<SelectionOffer> {
         self.cast_ref::<ActiveEventLoop>()?.selection_offer(selection)
+    }
+
+    fn take_selection_events(&self) -> Vec<SelectionEvent> {
+        self.cast_ref::<ActiveEventLoop>()
+            .map(|event_loop| event_loop.take_selection_events())
+            .unwrap_or_default()
     }
 
     fn set_selection(
