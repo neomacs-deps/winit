@@ -135,7 +135,8 @@ pub enum SelectionOwnership {
 /// can later be displaced and reported `Lost`:
 /// - `Accepted`: `token` is now the selection owner and its own payload is the
 ///   one requests are served from;
-/// - `Rejected`: the candidate was discarded and its payload dropped;
+/// - `Rejected`: the candidate was discarded and its payload dropped; when a
+///   source remains for the rejecting seat, `surviving` identifies its token;
 /// - `Lost`: a previously accepted token was superseded, cancelled, or removed,
 ///   so it no longer serves `selection`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

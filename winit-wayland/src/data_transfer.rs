@@ -857,30 +857,29 @@ impl<S> SelectionSlot<S> {
         }
     }
 
+    fn current_token_on_seat(&self, seat: &ObjectId) -> Option<SelectionToken> {
+        self.current.iter().rev().find(|entry| &entry.seat == seat).map(|entry| entry.token)
+    }
+
     fn cancel(&mut self, matches: impl Fn(&S) -> bool) -> bool {
         let pending_before = self.pending.len();
-        let mut removed_tokens = Vec::new();
+        let mut removed_sources: Vec<(ObjectId, SelectionToken)> = Vec::new();
         self.pending.retain(|candidate| {
             if matches(&candidate.entry.source) {
-                removed_tokens.push(candidate.entry.token);
+                removed_sources.push((candidate.entry.seat.clone(), candidate.entry.token));
                 false
             } else {
                 true
             }
         });
-        let surviving = self.current.last().map(|entry| entry.token);
-        self.record_rejected_sources(removed_tokens, surviving);
 
         let mut removed_undecided = false;
-        let mut removed_undecided_tokens = Vec::new();
-        self.undecided.retain(|_, sources| {
+        self.undecided.retain(|seat, sources| {
             let (removed, empty, tokens) = sources.cancel(&matches);
             removed_undecided |= removed;
-            removed_undecided_tokens.extend(tokens);
+            removed_sources.extend(tokens.into_iter().map(|token| (seat.clone(), token)));
             !empty
         });
-        let surviving = self.current.last().map(|entry| entry.token);
-        self.record_rejected_sources(removed_undecided_tokens, surviving);
 
         let current_before = self.current.len();
         let mut lost_tokens = Vec::new();
@@ -894,6 +893,10 @@ impl<S> SelectionSlot<S> {
         });
         for token in lost_tokens {
             self.events.push(SlotEvent::Lost(token));
+        }
+        for (seat, token) in removed_sources {
+            let surviving = self.current_token_on_seat(&seat);
+            self.events.push(SlotEvent::Rejected { token, surviving });
         }
         pending_before != self.pending.len()
             || removed_undecided
@@ -912,11 +915,9 @@ impl<S> SelectionSlot<S> {
                 true
             }
         });
-        let surviving =
-            self.current.iter().find(|entry| &entry.seat != seat).map(|entry| entry.token);
-        self.record_rejected_sources(removed_tokens, surviving);
+        self.record_rejected_sources(removed_tokens, None);
         if let Some(sources) = self.undecided.remove(seat) {
-            self.record_rejected_sources(sources.tokens(), surviving);
+            self.record_rejected_sources(sources.tokens(), None);
         }
         let mut lost_tokens = Vec::new();
         self.current.retain(|entry| {
@@ -1071,28 +1072,39 @@ impl<S> SelectionSlot<S> {
     /// newest value locally, `pgtkselect.c:176-200`). The value itself was
     /// already replaced when the candidate was stored; only the rejected
     /// entry's proxy is destroyed here.
+    fn mime_sets_equal(left: &[String], right: &[String]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        let mut left: Vec<&str> = left.iter().map(String::as_str).collect();
+        let mut right: Vec<&str> = right.iter().map(String::as_str).collect();
+        left.sort_unstable();
+        right.sort_unstable();
+        left == right
+    }
+
     fn adopt_entry(&mut self, rejected: SourceEntry<S>) {
         let token = rejected.token;
-        let same_seat_current = self
-            .current
-            .iter()
-            .find(|entry| entry.seat == rejected.seat)
-            .map(|entry| (entry.token, entry.mime_types == rejected.mime_types));
+        let same_seat_current =
+            self.current.iter().find(|entry| entry.seat == rejected.seat).map(|entry| entry.token);
         match same_seat_current {
-            Some((replaced_token, true)) => {
+            Some(replaced_token) => {
                 let Some(current) =
                     self.current.iter_mut().find(|entry| entry.seat == rejected.seat)
                 else {
                     return;
                 };
-                let SourceEntry { payload, .. } = rejected;
+                if !Self::mime_sets_equal(&current.mime_types, &rejected.mime_types) {
+                    self.events
+                        .push(SlotEvent::Rejected { token, surviving: Some(replaced_token) });
+                    return;
+                }
+                let SourceEntry { mime_types, payload, .. } = rejected;
                 current.token = token;
+                current.mime_types = mime_types;
                 current.payload = payload;
                 self.events.push(SlotEvent::Lost(replaced_token));
                 self.events.push(SlotEvent::Accepted(token));
-            },
-            Some((surviving, false)) => {
-                self.events.push(SlotEvent::Rejected { token, surviving: Some(surviving) });
             },
             None => {
                 self.events.push(SlotEvent::Rejected { token, surviving: None });
@@ -2828,6 +2840,83 @@ mod selection_slot_tests {
         assert!(!slot.is_empty());
         assert!(pending_tokens(&slot).is_empty());
         assert_eq!(undecided_tokens(&slot), vec![1]);
+    }
+
+    #[test]
+    fn rejected_candidate_with_reordered_mime_set_adopts_payload() {
+        let fixture = Fixture::new();
+        let seat = fixture.seat(2);
+        let mut slot = SelectionSlot::default();
+        let drops_old = Arc::new(AtomicUsize::new(0));
+        let drops_new = Arc::new(AtomicUsize::new(0));
+        let mut current = tagged_entry(SelectionToken(1), 100, &seat, 0x11, &drops_old);
+        current.mime_types = vec!["text/plain".to_owned(), "text/html".to_owned()];
+        slot.current.push(current);
+        let mut candidate = tagged_entry(SelectionToken(2), 101, &seat, 0x22, &drops_new);
+        candidate.mime_types = vec!["text/html".to_owned(), "text/plain".to_owned()];
+        slot.pending.push(candidate_with_entry(&fixture, candidate));
+
+        slot.settle(SelectionToken(2), 7, crate::seat::SeatEchoBehavior::Echoes);
+
+        assert_eq!(
+            slot.take_events(),
+            vec![
+                super::SlotEvent::Lost(SelectionToken(1)),
+                super::SlotEvent::Accepted(SelectionToken(2)),
+            ],
+        );
+        assert_eq!(current_token(&slot), Some(2));
+        assert_eq!(
+            slot.current[0].mime_types,
+            vec!["text/html".to_owned(), "text/plain".to_owned()],
+        );
+        assert_eq!(served_tag(&mut slot, SelectionToken(1)), Some(0x22));
+        assert_eq!(served_tag(&mut slot, SelectionToken(2)), None);
+        assert_eq!(drops_old.load(Ordering::SeqCst), 1);
+        assert_eq!(drops_new.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn cancel_reports_survivor_from_the_rejected_sources_seat() {
+        let fixture = Fixture::new();
+        let seat_a = fixture.seat(2);
+        let seat_b = fixture.seat(3);
+        let mut slot = SelectionSlot::default();
+        slot.current.push(entry(SelectionToken(1), &seat_a));
+        slot.pending.push(fixture.candidate(SelectionToken(2), &seat_b));
+
+        assert!(slot.cancel(|source| *source == SelectionToken(2)));
+        assert_eq!(
+            slot.take_events(),
+            vec![super::SlotEvent::Rejected { token: SelectionToken(2), surviving: None }],
+        );
+
+        slot.current.push(entry(SelectionToken(3), &seat_b));
+        slot.pending.push(fixture.candidate(SelectionToken(4), &seat_b));
+        assert!(slot.cancel(|source| *source == SelectionToken(4)));
+        assert_eq!(
+            slot.take_events(),
+            vec![super::SlotEvent::Rejected {
+                token: SelectionToken(4),
+                surviving: Some(SelectionToken(3)),
+            }],
+        );
+    }
+
+    #[test]
+    fn clear_seat_rejections_have_no_surviving_token() {
+        let fixture = Fixture::new();
+        let seat_a = fixture.seat(2);
+        let seat_b = fixture.seat(3);
+        let mut slot = SelectionSlot::default();
+        slot.current.push(entry(SelectionToken(1), &seat_a));
+        slot.pending.push(fixture.candidate(SelectionToken(2), &seat_b));
+
+        slot.clear_seat(&seat_b);
+        assert_eq!(
+            slot.take_events(),
+            vec![super::SlotEvent::Rejected { token: SelectionToken(2), surviving: None }],
+        );
     }
 
     #[test]
