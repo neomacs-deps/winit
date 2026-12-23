@@ -330,6 +330,7 @@ impl LayoutCache {
     }
 
     fn prepare_layout(locale_id: u64) -> Layout {
+        let _p = crate::probe::span("layout.prepare_layout");
         let mut layout = Layout {
             hkl: locale_id,
             numlock_on_keys: Default::default(),
