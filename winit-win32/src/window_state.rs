@@ -412,6 +412,7 @@ impl WindowFlags {
             } else {
                 SW_SHOW
             };
+            let _p = crate::probe::span(if flag == SW_SHOW { "ShowWindow(SW_SHOW)" } else { "ShowWindow(SW_SHOWNOACTIVATE)" });
             unsafe {
                 ShowWindow(window, flag);
             }
