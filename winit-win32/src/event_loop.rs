@@ -1353,6 +1353,7 @@ pub(super) unsafe extern "system" fn public_window_callback(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let _probe = crate::probe::msg(msg);
     let userdata = unsafe { util::get_window_long(window, GWL_USERDATA) };
 
     let userdata_ptr = match (userdata, msg) {

@@ -18,6 +18,7 @@ mod keyboard;
 mod keyboard_layout;
 mod monitor;
 mod precision_touchpad;
+mod probe;
 mod raw_input;
 mod window;
 mod window_state;
