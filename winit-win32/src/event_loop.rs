@@ -1244,8 +1244,12 @@ fn update_modifiers(window: HWND, userdata: &WindowData) {
 unsafe fn gain_active_focus(window: HWND, userdata: &WindowData) {
     use winit_core::event::WindowEvent::Focused;
 
-    update_modifiers(window, userdata);
+    {
+        let _p = crate::probe::span("gain.update_modifiers");
+        update_modifiers(window, userdata);
+    }
 
+    let _p = crate::probe::span("gain.send_focused");
     userdata.send_window_event(window, Focused(true));
 }
 
@@ -1431,6 +1435,7 @@ unsafe fn public_window_callback_inner(
 
     let keyboard_callback = || {
         use winit_core::event::WindowEvent::KeyboardInput;
+        let _p = (msg == WM_SETFOCUS).then(|| crate::probe::span("setfocus.keyboard"));
         let events =
             userdata.key_event_builder.process_message(window, msg, wparam, lparam, &mut result);
         for event in events {
