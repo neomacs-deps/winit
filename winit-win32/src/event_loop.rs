@@ -279,6 +279,8 @@ impl EventLoop {
             become_dpi_aware();
         }
 
+        crate::keyboard_layout::prepare_thread_layout_in_background(thread_id);
+
         let thread_msg_target = create_event_target_window();
 
         let runner_shared = Rc::new(EventLoopRunner::new(thread_id, thread_msg_target));

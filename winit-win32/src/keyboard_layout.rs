@@ -189,6 +189,7 @@ impl WindowsModifiers {
     }
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Layout {
     pub hkl: u64,
 
@@ -309,6 +310,12 @@ impl LayoutCache {
                 (locale_id, entry.insert(layout))
             },
         }
+    }
+
+    /// Keeps LAYOUT unless a layout for its locale is already known. The
+    /// layout a thread prepared first is the one every later lookup reads.
+    fn insert_prepared(&mut self, layout: Layout) {
+        self.layouts.entry(layout.hkl).or_insert(layout);
     }
 
     pub fn get_agnostic_mods(&mut self) -> ModifiersState {
@@ -1022,6 +1029,31 @@ fn vkey_to_non_char_key(
     }
 }
 
+/// Prepares the keyboard layout of the thread THREAD_ID on a new thread.
+///
+/// Preparing a layout asks `ToUnicodeEx` and `MapVirtualKeyExW` about every
+/// virtual key under every modifier combination, about 10 ms. The first
+/// `WM_SETFOCUS` of the event loop's first window needs it, and that message
+/// arrives inside the window's first `ShowWindow`. The layout is a function of
+/// the locale identifier alone, so another thread can prepare it while the
+/// event loop thread does other work. The layout is built without the cache
+/// lock, so a panic while preparing it cannot poison the cache, and a lookup
+/// that comes first prepares the layout itself, as without this.
+pub(crate) fn prepare_thread_layout_in_background(thread_id: u32) {
+    let spawned =
+        std::thread::Builder::new().name("winit keyboard layout".to_owned()).spawn(move || {
+            let locale_id = unsafe { GetKeyboardLayout(thread_id) } as u64;
+            if LAYOUT_CACHE.lock().unwrap().layouts.contains_key(&locale_id) {
+                return;
+            }
+            let layout = LayoutCache::prepare_layout(locale_id);
+            LAYOUT_CACHE.lock().unwrap().insert_prepared(layout);
+        });
+    if let Err(error) = spawned {
+        tracing::debug!(%error, "keyboard layout is prepared on first use");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1101,5 +1133,34 @@ mod tests {
             (WindowsModifiers::CONTROL | WindowsModifiers::ALT | WindowsModifiers::SHIFT).bits(),
             "an AltGr chord keeps the modifier state the layout composes from"
         );
+    }
+
+    #[test]
+    fn a_layout_prepared_on_another_thread_is_the_threads_own() {
+        let thread_id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let locale_id = unsafe { GetKeyboardLayout(0) } as u64;
+        let prepared = std::thread::spawn(move || {
+            LayoutCache::prepare_layout(unsafe { GetKeyboardLayout(thread_id) } as u64)
+        })
+        .join()
+        .unwrap();
+        assert!(prepared == LayoutCache::prepare_layout(locale_id));
+    }
+
+    #[test]
+    fn a_prepared_layout_never_replaces_a_known_one() {
+        let locale_id = unsafe { GetKeyboardLayout(0) } as u64;
+        let mut cache = LayoutCache::default();
+        let (_, known) = cache.get_current_layout();
+        let known_alt_graph = known.has_alt_graph;
+        let mut other = LayoutCache::prepare_layout(locale_id);
+        other.has_alt_graph = !known_alt_graph;
+        cache.insert_prepared(other);
+        assert_eq!(cache.layouts.len(), 1);
+        assert_eq!(cache.get_current_layout().1.has_alt_graph, known_alt_graph);
+
+        let mut empty = LayoutCache::default();
+        empty.insert_prepared(LayoutCache::prepare_layout(locale_id));
+        assert!(empty.layouts.contains_key(&locale_id));
     }
 }
