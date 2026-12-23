@@ -1561,9 +1561,11 @@ impl InitData<'_> {
     unsafe fn create_window_data(&self, win: &Window) -> event_loop::WindowData {
         let _p = crate::probe::span("nc.drag_and_drop");
         let file_drop_handler = if self.win_attributes.drag_and_drop {
+            let _ole = crate::probe::span("dnd.ole_initialize");
             if let Err(err) = crate::data_transfer::ensure_ole_initialized() {
                 panic!("{err}");
             }
+            drop(_ole);
 
             let file_drop_runner = self.runner.clone();
             let window_id = win.id();
@@ -1578,7 +1580,9 @@ impl InitData<'_> {
             let handler_interface_ptr =
                 unsafe { file_drop_handler.interface_unchecked_mut() as *mut _ as *mut c_void };
 
+            let _rdd = crate::probe::span("dnd.register_drag_drop");
             assert_eq!(unsafe { RegisterDragDrop(win.window.hwnd(), handler_interface_ptr) }, S_OK);
+            drop(_rdd);
             Some(file_drop_handler)
         } else {
             None
