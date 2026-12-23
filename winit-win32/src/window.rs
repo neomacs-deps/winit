@@ -1525,7 +1525,10 @@ impl InitData<'_> {
         // If the system theme is dark, we need to set the window theme now
         // before we update the window flags (and possibly show the
         // window for the first time).
+        let _p = crate::probe::span("nc.try_theme");
         let current_theme = try_theme(window, self.attributes.preferred_theme, false);
+        drop(_p);
+        let _p = crate::probe::span("nc.window_state");
 
         let window_state = {
             let window_state = WindowState::new(
@@ -1542,9 +1545,15 @@ impl InitData<'_> {
             window_state
         };
 
-        enable_non_client_dpi_scaling(window);
-
-        unsafe { ImeContext::set_ime_allowed(window, false) };
+        drop(_p);
+        {
+            let _p = crate::probe::span("nc.enable_non_client_dpi_scaling");
+            enable_non_client_dpi_scaling(window);
+        }
+        {
+            let _p = crate::probe::span("nc.set_ime_allowed");
+            unsafe { ImeContext::set_ime_allowed(window, false) };
+        }
 
         // If this is a modal dialog, remember its owner window; it's disabled while the dialog is
         // visible (see `set_modal_owner_disabled`).
@@ -1558,6 +1567,7 @@ impl InitData<'_> {
     }
 
     unsafe fn create_window_data(&self, win: &Window) -> event_loop::WindowData {
+        let _p = crate::probe::span("nc.drag_and_drop");
         let file_drop_handler = if self.win_attributes.drag_and_drop {
             if let Err(err) = crate::data_transfer::ensure_ole_initialized() {
                 panic!("{err}");
@@ -1582,6 +1592,8 @@ impl InitData<'_> {
             None
         };
 
+        drop(_p);
+        let _p = crate::probe::span("nc.window_data_touchpad");
         event_loop::WindowData {
             window_state: win.window_state.clone(),
             event_loop_runner: self.runner.clone(),
@@ -1609,6 +1621,7 @@ impl InitData<'_> {
     // callback.
     pub unsafe fn on_nccreate(&mut self, window: HWND) -> Option<isize> {
         let runner = self.runner.clone();
+        let _p = crate::probe::span("on_nccreate");
         let result = runner.catch_unwind(|| {
             let window = unsafe { self.create_window(window) };
             let window_data = unsafe { self.create_window_data(&window) };
@@ -1624,6 +1637,7 @@ impl InitData<'_> {
     }
 
     pub unsafe fn on_create(&mut self) {
+        let _probe_on_create = crate::probe::span("on_create");
         let win = self.window.as_mut().expect("failed window creation");
 
         // making the window transparent
@@ -1644,10 +1658,12 @@ impl InitData<'_> {
             unsafe { DeleteObject(region) };
         }
 
+        let _p = crate::probe::span("oc.taskbar_icons");
         win.set_skip_taskbar(self.win_attributes.skip_taskbar);
         win.set_window_icon(self.attributes.window_icon.clone());
         win.set_taskbar_icon(self.win_attributes.taskbar_icon.clone());
         win.set_use_system_scroll_speed(self.win_attributes.use_system_wheel_speed);
+        drop(_p);
 
         let attributes = self.attributes.clone();
 
@@ -1655,17 +1671,30 @@ impl InitData<'_> {
             win.set_content_protected(true);
         }
 
-        win.set_cursor(attributes.cursor);
+        {
+            let _p = crate::probe::span("oc.set_cursor");
+            win.set_cursor(attributes.cursor);
+        }
 
         // Set visible before setting the size to ensure the
         // attribute is correctly applied.
-        win.set_visible(attributes.visible);
+        {
+            let _p = crate::probe::span("oc.set_visible");
+            win.set_visible(attributes.visible);
+        }
 
         // Removes the minimize button from a modal dialog, see `set_enabled_buttons`.
-        win.set_enabled_buttons(attributes.enabled_buttons);
+        {
+            let _p = crate::probe::span("oc.set_enabled_buttons");
+            win.set_enabled_buttons(attributes.enabled_buttons);
+        }
 
-        let _ =
-            win.request_surface_size(initial_surface_size(&self.attributes, win.scale_factor()));
+        {
+            let _p = crate::probe::span("oc.request_surface_size");
+            let _ = win
+                .request_surface_size(initial_surface_size(&self.attributes, win.scale_factor()));
+        }
+        let _p = crate::probe::span("oc.rest");
 
         // let margins = MARGINS {
         //     cxLeftWidth: 1,
@@ -1709,8 +1738,12 @@ unsafe fn init(
         .and_then(|attrs| attrs.cast::<WindowAttributesWindows>().ok())
         .unwrap_or_default();
 
+    let _probe_init = crate::probe::span("init");
     let class_name = util::encode_wide(&win_attributes.class_name);
-    unsafe { register_window_class(&class_name) };
+    {
+        let _p = crate::probe::span("register_window_class");
+        unsafe { register_window_class(&class_name) };
+    }
 
     let is_popup = matches!(attributes.window_type, WindowType::Popup);
     let is_dialog = matches!(attributes.window_type, WindowType::Dialog);
@@ -1826,6 +1859,7 @@ unsafe fn init(
     let mut initdata =
         InitData { runner, attributes, win_attributes, window_flags, modal_owner, window: None };
 
+    let _probe_cw = crate::probe::span("CreateWindowExW");
     let handle = unsafe {
         CreateWindowExW(
             ex_style,
@@ -1843,6 +1877,7 @@ unsafe fn init(
         )
     };
 
+    drop(_probe_cw);
     // If the window creation in `InitData` panicked, then should resume panicking here
     if let Err(panic_error) = runner.take_panic_error() {
         panic::resume_unwind(panic_error)
