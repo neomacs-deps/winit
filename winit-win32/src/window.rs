@@ -1185,7 +1185,10 @@ impl CoreWindow for Window {
                 ImeRequest::Enable(enable) => {
                     let capabilities = *enable.capabilities();
                     state.ime_capabilities = Some(capabilities);
-                    ImeContext::set_ime_allowed(hwnd, true);
+                    {
+                        let _p = crate::probe::span("ime.enable.associate");
+                        ImeContext::set_ime_allowed(hwnd, true);
+                    }
                     (capabilities, enable.request_data())
                 },
                 ImeRequest::Update(request_data) => {
@@ -1206,6 +1209,7 @@ impl CoreWindow for Window {
 
             if let Some((spot, size)) = request_data.cursor_area {
                 if capabilities.cursor_area() {
+                    let _p = crate::probe::span("ime.cursor_area");
                     let scale_factor = state.scale_factor;
                     ImeContext::current(window.hwnd()).set_ime_cursor_area(
                         spot,
@@ -1552,7 +1556,9 @@ impl InitData<'_> {
         }
         {
             let _p = crate::probe::span("nc.set_ime_allowed");
-            unsafe { ImeContext::set_ime_allowed(window, false) };
+            if std::env::var_os("WPROBE_KEEP_IME").is_none() {
+                unsafe { ImeContext::set_ime_allowed(window, false) };
+            }
         }
 
         // If this is a modal dialog, remember its owner window; it's disabled while the dialog is
