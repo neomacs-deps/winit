@@ -3,6 +3,7 @@ use std::os::windows::prelude::OsStringExt;
 use std::ptr::null_mut;
 
 use dpi::{Position, Size};
+use tracing::warn;
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::UI::Input::Ime::{
     ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT,
@@ -12,6 +13,7 @@ use windows_sys::Win32::UI::Input::Ime::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_IMMENABLED};
 use winit_common::text::utf16_to_utf8_offset;
+use winit_core::window::{ImeCapabilities, ImeEnableRequest, ImeRequestData};
 
 use crate::HWND;
 
@@ -151,6 +153,58 @@ impl ImeContext {
         }
     }
 
+    /// Set up the input context of a window that was just created and return the IME
+    /// capabilities it starts with.
+    ///
+    /// A new window shares its thread's default input context: "this default input context is a
+    /// shared resource and is associated with each newly created window"
+    /// (<https://learn.microsoft.com/en-us/windows/win32/intl/input-context>). A window created
+    /// with the IME enabled keeps that association, so enabling it costs no re-association.
+    /// Otherwise the context is detached, as [`ImeRequest::Disable`] would.
+    ///
+    /// [`ImeRequest::Disable`]: winit_core::window::ImeRequest::Disable
+    pub unsafe fn initialize(
+        hwnd: HWND,
+        enable: Option<&ImeEnableRequest>,
+        scale_factor: f64,
+    ) -> Option<ImeCapabilities> {
+        match enable {
+            Some(enable) => {
+                let capabilities = *enable.capabilities();
+                unsafe {
+                    Self::apply_request_data(
+                        hwnd,
+                        capabilities,
+                        enable.request_data(),
+                        scale_factor,
+                    )
+                };
+                Some(capabilities)
+            },
+            None => {
+                unsafe { Self::set_ime_allowed(hwnd, false) };
+                None
+            },
+        }
+    }
+
+    /// Apply the parts of `request_data` that `capabilities` enable and Windows supports: the
+    /// cursor area places the composition and candidate windows.
+    pub unsafe fn apply_request_data(
+        hwnd: HWND,
+        capabilities: ImeCapabilities,
+        request_data: &ImeRequestData,
+        scale_factor: f64,
+    ) {
+        if let Some((spot, size)) = request_data.cursor_area {
+            if capabilities.cursor_area() {
+                unsafe { ImeContext::current(hwnd).set_ime_cursor_area(spot, size, scale_factor) };
+            } else {
+                warn!("discarding IME cursor area update without capability enabled.");
+            }
+        }
+    }
+
     pub unsafe fn system_has_ime() -> bool {
         unsafe { GetSystemMetrics(SM_IMMENABLED) != 0 }
     }
@@ -161,3 +215,7 @@ impl Drop for ImeContext {
         unsafe { ImmReleaseContext(self.hwnd, self.himc) };
     }
 }
+
+#[cfg(test)]
+#[path = "ime/tests/ime_test.rs"]
+mod tests;

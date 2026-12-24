@@ -1204,18 +1204,7 @@ impl CoreWindow for Window {
                 _ => return,
             };
 
-            if let Some((spot, size)) = request_data.cursor_area {
-                if capabilities.cursor_area() {
-                    let scale_factor = state.scale_factor;
-                    ImeContext::current(window.hwnd()).set_ime_cursor_area(
-                        spot,
-                        size,
-                        scale_factor,
-                    );
-                } else {
-                    warn!("discarding IME cursor area update without capability enabled.");
-                }
-            }
+            ImeContext::apply_request_data(hwnd, capabilities, request_data, state.scale_factor);
         });
 
         Ok(())
@@ -1544,7 +1533,10 @@ impl InitData<'_> {
 
         enable_non_client_dpi_scaling(window);
 
-        unsafe { ImeContext::set_ime_allowed(window, false) };
+        let ime_capabilities = unsafe {
+            ImeContext::initialize(window, self.win_attributes.ime.as_ref(), scale_factor)
+        };
+        window_state.lock().unwrap().ime_capabilities = ime_capabilities;
 
         // If this is a modal dialog, remember its owner window; it's disabled while the dialog is
         // visible (see `set_modal_owner_disabled`).

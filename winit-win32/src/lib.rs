@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::HANDLE;
 use winit_core::event::DeviceId;
 use winit_core::icon::{BadIcon, Icon};
-use winit_core::window::{PlatformWindowAttributes, Window as CoreWindow};
+use winit_core::window::{ImeEnableRequest, PlatformWindowAttributes, Window as CoreWindow};
 
 pub use self::event_loop::{EventLoop, PlatformSpecificEventLoopAttributes};
 use self::icon::{RaiiIcon, SelectedCursor};
@@ -479,6 +479,7 @@ pub struct WindowAttributesWindows {
     pub(crate) corner_preference: Option<CornerPreference>,
     pub(crate) use_system_wheel_speed: bool,
     pub(crate) precision_touchpad: bool,
+    pub(crate) ime: Option<ImeEnableRequest>,
 }
 
 impl Default for WindowAttributesWindows {
@@ -500,6 +501,7 @@ impl Default for WindowAttributesWindows {
             corner_preference: None,
             use_system_wheel_speed: true,
             precision_touchpad: false,
+            ime: None,
         }
     }
 }
@@ -650,6 +652,22 @@ impl WindowAttributesWindows {
     /// The default is `true`.
     pub fn with_use_system_scroll_speed(mut self, should_use: bool) -> Self {
         self.use_system_wheel_speed = should_use;
+        self
+    }
+
+    /// Create the window with the IME enabled by `enable`, as if
+    /// [`Window::request_ime_update`] with [`ImeRequest::Enable`] ran right after creation.
+    ///
+    /// A window starts with its thread's default input context. Without this attribute winit
+    /// detaches that context while creating the window, and enabling the IME later attaches it
+    /// again. With it, the window keeps the context it was created with.
+    ///
+    /// The default is `None`: the window starts with the IME disabled.
+    ///
+    /// [`Window::request_ime_update`]: winit_core::window::Window::request_ime_update
+    /// [`ImeRequest::Enable`]: winit_core::window::ImeRequest::Enable
+    pub fn with_ime(mut self, enable: ImeEnableRequest) -> Self {
+        self.ime = Some(enable);
         self
     }
 }
